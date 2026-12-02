@@ -25,6 +25,12 @@ program test_coupler_global
     !       double-counted amount only for coverage above 1 + 1e-9 (not round-off).
     !   (d) an intensive merge of a constant returns the constant to 1e-14.
     !   (e) split with var_src == ref_src returns ref_dst exactly.
+    !   (g) owners on a target finer than the lower-priority grid: a 2 deg grid
+    !       (lo) cut mid-cell by the edge of a 0.25 deg grid (hi), merged on the
+    !       1 deg grid. A fractional owner (1 - covered fraction) double-counts
+    !       the target cell inside the covered half (frac_tot 1.5); the ceded
+    !       owner of coupler_owner_reduce gives frac_tot <= 1 everywhere, 1 inside
+    !       hi, 0 in the ceded half outside hi, 1 beyond.
     ! Pole and seam geometry (check_pole_seam), "con" to both global grids:
     !   an ANT-like polar-stereographic grid over the pole and Greenland-like
     !   oblique stereographic grids across the 0/360 meridian and across the
@@ -69,6 +75,7 @@ program test_coupler_global
     call check_target(gps, gga)
     call check_coupler(gps, gll, gga)
     call check_pole_seam(gll, gga)
+    call check_owner_fine(gll)
 
     call execute_command_line("rm -rf "//fldr)
     if (fails > 0) then
@@ -311,6 +318,64 @@ contains
             write(*,*) "(e) split(var_src == ref_src) == ref_dst"
         end if
     end subroutine check_coupler
+
+    subroutine check_owner_fine(gll)
+        ! (g): see the header.
+        type(grid_class), intent(in) :: gll
+        type(coupler_class) :: cpl
+        type(coupler_merge_t) :: acc
+        type(grid_class) :: glo, ghi
+        real(dp), allocatable :: ol(:,:), oh(:,:), f(:,:), bg(:,:), tmp(:,:), ftot(:,:)
+        integer :: ig, j45, k
+
+        call coupler_init(cpl, map_fldr=fldr//"/cpl_own")
+        call coupler_add_grid(cpl, "glob-ll1", gll)
+        ! lo: 2 deg cells, edges 100, 102, ..., 120 E and 40, ..., 50 N
+        call grid_init(glo, name="own-lo", mtype="latlon", units="degrees", planet="WGS84", &
+                       x0=101.0_dp, dx=2.0_dp, nx=10, y0=41.0_dp, dy=2.0_dp, ny=5)
+        ! hi: 0.25 deg cells, 100..109 E (its east edge halves the lo cell 108..110), 40..50 N
+        call grid_init(ghi, name="own-hi", mtype="latlon", units="degrees", planet="WGS84", &
+                       x0=100.125_dp, dx=0.25_dp, nx=36, y0=40.125_dp, dy=0.25_dp, ny=40)
+        call coupler_add_grid(cpl, "own-lo", glo)
+        call coupler_add_grid(cpl, "own-hi", ghi)
+        allocate(oh(36, 40), ol(10, 5), bg(gll%G%nx, gll%G%ny), ftot(gll%G%nx, gll%G%ny))
+        oh = 1.0_dp
+        bg = 0.0_dp
+        ig = 110; j45 = 135                                 ! the 1 deg target cell 109..110 E, 44..45 N (the gap)
+
+        do k = 1, 2
+            if (k == 1) then                                ! a fractional owner (1 - covered fraction)
+                call remap(cpl, oh, "own-hi", f, "own-lo", method="con", norm="dst")
+                ol = 1.0_dp - merge(f, 0.0_dp, f /= mv_dp)
+            else                                            ! the ceded owner
+                ol = 1.0_dp
+                call coupler_owner_reduce(cpl, "own-hi", oh, "own-lo", ol)
+            end if
+            call coupler_merge_begin(acc, cpl, "glob-ll1")
+            call coupler_merge_add(acc, cpl, "own-hi", oh*0.0_dp + 1.0_dp, owner=oh)
+            call coupler_merge_add(acc, cpl, "own-lo", ol*0.0_dp + 1.0_dp, owner=ol)
+            call coupler_merge_end(acc, cpl, bg, tmp, frac_tot=ftot, overlap_tol=10.0_dp)
+            if (k == 1) then
+                write(*,*) "(g) fractional owner: max frac_tot =", maxval(ftot)
+                if (maxval(ftot) <= 1.01_dp) then
+                    write(*,*) "FAIL: (g) the geometry does not double-count with a fractional owner"; fails = fails + 1
+                end if
+            else
+                write(*,*) "(g) ceded owner: lo owner per column", ol(:, 3), " max frac_tot =", maxval(ftot), &
+                           " frac_tot at 108.5, 109.5, 110.5 E:", ftot(ig - 1, j45), ftot(ig, j45), ftot(ig + 1, j45)
+                if (any(ol(1:5, :) /= 0.0_dp) .or. any(ol(6:10, :) /= 1.0_dp)) then
+                    write(*,*) "FAIL: (g) lo cells touched by hi are not ceded whole"; fails = fails + 1
+                end if
+                if (maxval(ftot) > 1.0_dp + 1.0e-9_dp) then
+                    write(*,*) "FAIL: (g) ceded owners overlap on the finer target"; fails = fails + 1
+                end if
+                if (abs(ftot(ig - 1, j45) - 1.0_dp) > 1.0e-9_dp .or. abs(ftot(ig, j45)) > 1.0e-9_dp .or. &
+                    abs(ftot(ig + 1, j45) - 1.0_dp) > 1.0e-9_dp) then
+                    write(*,*) "FAIL: (g) frac_tot is not 1 inside hi, 0 in the ceded gap, 1 beyond"; fails = fails + 1
+                end if
+            end if
+        end do
+    end subroutine check_owner_fine
 
     subroutine merge_log_case(cpl, acc, va, oa, bg, scale, expect_log)
         ! A single domain with owner weights scale*oa (cells inside the disk then

@@ -214,7 +214,11 @@ intensive:  var_k = (1 - min(F_k,1))·bg_k + Σ_d A_dk / max(F_k,1)
 
   ```fortran
   subroutine coupler_owner_reduce(cpl, src_hi, owner_hi, dst, owner)
-      ! owner := max(0, owner - remap(owner_hi, src_hi -> dst, "con", norm="dst"))
+      ! owner := 0 where remap(owner_hi, src_hi -> dst, "con", norm="dst") > 1e-9
+      ! (whole cells: a fractional owner 1 - f is spread evenly over its cell and
+      ! double-counts on a target finer than dst, e.g. GAUSS-L170 at 80N, ~10 km
+      ! in longitude, under a 32 km grid cut by a 16 km domain; the ceded cells
+      ! leave a gap of at most one dst cell, filled by the background)
   ```
 
 - Order independence: `merge_end` sums `F_dk`, `A_dk` in the order of the
@@ -406,7 +410,7 @@ convert at their own boundary).
 
 | File | Checks |
 |---|---|
-| `test_coupler_global.f90` | Polar-stereographic disk domain (load inside a disk, missing outside) onto global 1° lon-lat and onto `grid_init_gaussian` T64. (a) `norm="dst"` with registered areas: `coupler_integral` equal on both grids to 1e-12 relative. (b) `frac2 ∈ [0,1]`; `Σ wfull_dst·frac2 = Σ_valid wcov_src` to 1e-10; 1 for targets inside the disk, 0 outside. (c) Two overlapping regional grids (different projections), owners from `coupler_owner_reduce`: merged integral = background part + Σ owned regional integrals; `merge(A,B)` bit-identical to `merge(B,A)` (`==`); without owners `max(frac_tot) > 1 + tol`. (d) `kind="intensive"` merge of a constant returns the constant to 1e-14. (e) `split` with `var_src == ref_src` returns `ref_dst` exactly. (f) A pruned and an unpruned map give the same integrals to 1e-13. |
+| `test_coupler_global.f90` | Polar-stereographic disk domain (load inside a disk, missing outside) onto global 1° lon-lat and onto `grid_init_gaussian` T64. (a) `norm="dst"` with registered areas: `coupler_integral` equal on both grids to 1e-12 relative. (b) `frac2 ∈ [0,1]`; `Σ wfull_dst·frac2 = Σ_valid wcov_src` to 1e-10; 1 for targets inside the disk, 0 outside. (c) Two overlapping regional grids (different projections), owners from `coupler_owner_reduce`: merged integral = background part + Σ owned regional integrals; `merge(A,B)` bit-identical to `merge(B,A)` (`==`); without owners `max(frac_tot) > 1 + tol`. (g) A 2° grid cut mid-cell by the edge of a 0.25° grid, merged on 1°: a fractional owner gives `frac_tot` 1.5; the ceded owner `≤ 1`, 1 inside, 0 in the ceded half, 1 beyond. (d) `kind="intensive"` merge of a constant returns the constant to 1e-14. (e) `split` with `var_src == ref_src` returns `ref_dst` exactly. (f) A pruned and an unpruned map give the same integrals to 1e-13. |
 | `test_gauss_bounds.f90` | `grid_init_gaussian(nlat=96, nlon=192, "Spherical Earth")`: bounds monotonic, ±90 at the ends, each node inside its band; `area = R²Δλ·w_j` to 1e-13; `Σ area = 4πR²`; ll -> Gauss `con` of 1 is 1; `Σ_k Δλ w_j v_k` equals the band-metric source integral to 1e-13 (no rescale); `grid_cdo` write/read keeps `y_bnds`; a polar-cell spherical clip returns no NaN. |
 | `test_grid_signature.f90` | Two grids with one name and different `dy` in one folder: `on_mismatch="error"` stops (run as a separate process, exit code checked), `"rebuild"` regenerates; an in-memory grid and its `grid_<name>.txt` round trip have equal signatures; a legacy file without attributes loads; size mismatch stops; `hash_names=.true.` gives two files that coexist. |
 | `test_coupler_bitident.f90` | Fixed call set (con/bilin/nn, dp/sp/int, `stat` variants, `reset=.false.`, `mask_pack`, `fill_method`, 3D) written to a stream file; `bitident.sh <ref-commit>` builds the same test at the pre-change commit in a worktree and compares with `cmp`. In-binary: `frac2` present vs absent gives identical `var2`; `remap` vs direct `map_field` identical. |

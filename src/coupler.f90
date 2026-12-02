@@ -45,6 +45,7 @@ module coupler
     private
 
     real(dp), parameter :: MERGE_LOG_TOL = 1.0e-9_dp  ! coverage above 1 + this is logged by coupler_merge_end (round-off is not)
+    real(dp), parameter :: OWNER_CEDE_TOL = 1.0e-9_dp ! coupler_owner_reduce: a cell covered above this by a higher domain is ceded (round-off slivers are not)
     integer, parameter :: SLOTS_INIT = 8   ! initial slot-array size (doubles on growth)
 
     type grid_slot
@@ -511,10 +512,15 @@ contains
     end subroutine coupler_split
 
     subroutine coupler_owner_reduce(cpl, src_hi, owner_hi, dst, owner)
-        ! Priority-ordered ownership: remove from `owner` (on grid dst) the
-        ! part of each cell already owned by the higher-priority domain src_hi:
-        !   owner := max(0, owner - (covered fraction of owner_hi on dst))
+        ! Priority-ordered ownership: a cell of `owner` (on grid dst) that the
+        ! higher-priority domain src_hi covers at all is ceded whole:
+        !   owner := 0 where (covered fraction of owner_hi on dst) > OWNER_CEDE_TOL
         ! via the cached src_hi -> dst "con" map (norm="dst" in the map metric).
+        ! Whole cells, not owner - fraction: a partial owner is spread evenly
+        ! over its cell, so on a target grid finer than dst (in any direction)
+        ! a target cell inside the covered part would be counted twice. Ceded
+        ! cells leave a gap of at most one dst cell along the edge of src_hi
+        ! (coverage < 1: the background fills it), never an overlap.
         ! Call once at init, in priority order.
         type(coupler_class), intent(inout) :: cpl
         character(len=*),    intent(in)    :: src_hi, dst
@@ -528,7 +534,7 @@ contains
             call fesm_error("coupler_owner_reduce", "owner has the wrong shape for grid '"//trim(dst)//"'.")
         allocate(f(size(owner,1), size(owner,2)))
         call map_field(cpl%maps(im)%map, "owner", owner_hi, f, norm="dst")
-        where (f /= mv_dp) owner = max(0.0_dp, owner - f)
+        where (f /= mv_dp .and. f > OWNER_CEDE_TOL) owner = 0.0_dp
     end subroutine coupler_owner_reduce
 
     ! ----- registry internals --------------------------------------------------
