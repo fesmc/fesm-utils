@@ -374,10 +374,13 @@ returns `v·area`).
   on the order of `coupler_merge_add` calls; adding a domain twice is an error.
   `max(F) > 1 + overlap_tol` (default `1e-2`) stops and names the overlapping
   domains; a smaller excess is accepted and the double-counted amount logged.
-- `coupler_owner_reduce(cpl, src_hi, owner_hi, dst, owner)` removes from
-  `owner` (on `dst`) the part already owned by the higher-priority domain:
-  `owner := max(0, owner - covered fraction of owner_hi)`. Call it once at init,
-  in priority order, to make `Σ_d o_d = 1` where domains overlap.
+- `coupler_owner_reduce(cpl, src_hi, owner_hi, dst, owner)` cedes to the
+  higher-priority domain every cell of `owner` (on `dst`) that it covers:
+  `owner := 0` where the covered fraction of `owner_hi` exceeds `1e-9`. Whole
+  cells, because a partial owner is spread evenly over its cell and would
+  double-count on a target grid finer than `dst`; the price is a gap of at most
+  one `dst` cell along the edge of `src_hi`, which the background fills. Call it
+  once at init, in priority order, to make `Σ_d o_d ≤ 1` on every target grid.
 - `coupler_split(cpl, src, var_src, dst, var_dst [, method, ref_src, ref_dst,
   missing_value, fill_method, mask2])`: global → regional. Without references
   it is `remap` (default `method="bilin"`); with both,

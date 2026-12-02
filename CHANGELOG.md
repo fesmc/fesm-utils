@@ -201,6 +201,11 @@ All notable changes to fesm-utils are documented here.
   subnormals (`test_fields_nonfinite`, `fields_abort_nonfinite_*`).
 
 ### Fixed
+- **coupler**: `coupler_owner_reduce` cedes whole cells (`owner = 0` where the higher-priority
+  domain covers more than `1e-9`) instead of `max(0, owner - f)`. A fractional owner is spread
+  evenly over its cell and double-counted on target grids finer than the owner grid (kryos:
+  GreenlandPaleo 16 km over North 32 km stopped on GAUSS-L170 with coverage 1.21). Ceded cells
+  leave a gap of at most one cell, filled by the background. `test_coupler_global` (g).
 - **ncio**: `nc_read` returns the values as stored. The reader set every value below `1e-30` in magnitude to
   exactly zero (`NCIO_TOL_UNDERFLOW`, removed), so a restart lost the tiny values a model had written (decayed
   Maxwell memories below `1e-30`). `nc_write` never flushed. `test_ncio_tiny` (double `1e-35`, `3e-120`,
