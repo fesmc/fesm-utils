@@ -1,6 +1,17 @@
-module solver_krylov
+module fesm_linsolve
     ! Krylov solvers for sparse linear systems Ax=b in CSR storage, with
     ! results that do not depend on the number of OpenMP threads.
+    !
+    ! Use:
+    !   type(linsolve_opts) :: opts
+    !   type(linsolve_info) :: info
+    !   call linsolve_opts_parse(opts, "-i bicgstab -p ilu -maxiter 500 -tol 1e-10")
+    !   call linsolve_csr(info, x, ptr, idx, val, b, opts)
+    !   if (info%status /= LS_SUCCESS) ...      ! LS_BREAKDOWN, LS_MAXITER
+    ! opts can also be set field by field. Bad options, bad input and a
+    ! preconditioner that cannot be built (zero diagonal, zero ILU pivot) stop
+    ! the run through fesm_error, or, with the optional stat argument, return
+    ! stat = 1 (and info%status = LS_ERROR).
     !
     ! The algorithms follow LIS 2.1 (lis_cg, lis_minres, lis_bicg, lis_bicgstab,
     ! lis_bicgsafe and the Jacobi, SSOR and ILU(0) preconditioners), including its convergence test
@@ -8,10 +19,10 @@ module solver_krylov
     ! ("-i cg -p jacobi -maxiter 100 -tol 1e-3 -initx_zeros false") gives the
     ! same method. What differs is the order of the floating-point sums:
     !
-    !   - Inner products and norms sum fixed chunks of KRY_CHUNK rows, each in
+    !   - Inner products and norms sum fixed chunks of LS_CHUNK rows, each in
     !     row order, then the chunk sums in chunk order. The partition does not
     !     depend on the threads, only on n.
-    !   - SSOR and ILU(0) work on fixed blocks of KRY_PREC_BLOCK rows,
+    !   - SSOR and ILU(0) work on fixed blocks of LS_PREC_BLOCK rows,
     !     dropping the couplings between blocks (LIS uses one block per thread,
     !     so its preconditioner changes with the threads).
     !   - The matrix-vector product sums each row in storage order. The
@@ -21,49 +32,52 @@ module solver_krylov
     ! All other operations are element-wise and exact in any order.
 
 
+    use fesm_log, only : fesm_error
+
     implicit none
 
     integer, parameter :: dp = kind(1.0d0)
 
     ! Fixed partition sizes [rows]: changing them changes results (not their
     ! independence of the thread count).
-    integer, parameter :: KRY_CHUNK      = 1024
-    integer, parameter :: KRY_PREC_BLOCK = 4096
+    integer, parameter :: LS_CHUNK      = 1024
+    integer, parameter :: LS_PREC_BLOCK = 4096
 
     ! Return status (same codes as LIS and solver_linear's LGS_*)
-    integer, parameter :: KRY_SUCCESS   = 0
-    integer, parameter :: KRY_BREAKDOWN = 2
-    integer, parameter :: KRY_MAXITER   = 4
+    integer, parameter :: LS_SUCCESS   = 0
+    integer, parameter :: LS_ERROR     = 1      ! bad input or preconditioner (with stat)
+    integer, parameter :: LS_BREAKDOWN = 2
+    integer, parameter :: LS_MAXITER   = 4
 
-    integer, parameter :: KRY_CG       = 1
-    integer, parameter :: KRY_MINRES   = 2
-    integer, parameter :: KRY_BICGSTAB = 3
-    integer, parameter :: KRY_BICG     = 4
-    integer, parameter :: KRY_BICGSAFE = 5
+    integer, parameter :: LS_CG       = 1
+    integer, parameter :: LS_MINRES   = 2
+    integer, parameter :: LS_BICGSTAB = 3
+    integer, parameter :: LS_BICG     = 4
+    integer, parameter :: LS_BICGSAFE = 5
 
-    integer, parameter :: KRY_PREC_NONE   = 0
-    integer, parameter :: KRY_PREC_JACOBI = 1
-    integer, parameter :: KRY_PREC_SSOR   = 2
-    integer, parameter :: KRY_PREC_ILU    = 3
+    integer, parameter :: LS_PREC_NONE   = 0
+    integer, parameter :: LS_PREC_JACOBI = 1
+    integer, parameter :: LS_PREC_SSOR   = 2
+    integer, parameter :: LS_PREC_ILU    = 3
 
-    type krylov_opts
-        integer  :: method      = KRY_CG        ! LIS default (-i cg)
-        integer  :: precon      = KRY_PREC_NONE ! LIS default (-p none)
+    type linsolve_opts
+        integer  :: method      = LS_CG        ! LIS default (-i cg)
+        integer  :: precon      = LS_PREC_NONE ! LIS default (-p none)
         integer  :: maxiter     = 1000          ! LIS default
         real(dp) :: tol         = 1.0e-12_dp    ! LIS default
         logical  :: initx_zeros = .TRUE.        ! LIS default
         real(dp) :: ssor_omega  = 1.0_dp        ! LIS default
     end type
 
-    type krylov_info
+    type linsolve_info
         integer  :: iter   = 0
-        integer  :: status = KRY_SUCCESS
+        integer  :: status = LS_SUCCESS
         real(dp) :: resid  = 0.0_dp             ! Relative residual at exit (LIS convention)
         real(dp) :: time   = 0.0_dp             ! [s] Wall time of the solve
     end type
 
     ! CSR matrix (1-based) and the preconditioner built from it
-    type kry_matrix
+    type ls_matrix
         integer :: n
         integer,  pointer, contiguous :: ptr(:) => null()
         integer,  pointer, contiguous :: idx(:) => null()
@@ -79,138 +93,174 @@ module solver_krylov
     end type
 
     private
-    public :: KRY_CHUNK, KRY_PREC_BLOCK
-    public :: KRY_SUCCESS, KRY_BREAKDOWN, KRY_MAXITER
-    public :: KRY_CG, KRY_MINRES, KRY_BICGSTAB, KRY_BICG, KRY_BICGSAFE
-    public :: KRY_PREC_NONE, KRY_PREC_JACOBI, KRY_PREC_SSOR, KRY_PREC_ILU
-    public :: krylov_opts, krylov_info
-    public :: krylov_parse_opts
-    public :: krylov_solve
-    public :: kry_dot
+    public :: LS_CHUNK, LS_PREC_BLOCK
+    public :: LS_SUCCESS, LS_ERROR, LS_BREAKDOWN, LS_MAXITER
+    public :: LS_CG, LS_MINRES, LS_BICGSTAB, LS_BICG, LS_BICGSAFE
+    public :: LS_PREC_NONE, LS_PREC_JACOBI, LS_PREC_SSOR, LS_PREC_ILU
+    public :: linsolve_opts, linsolve_info
+    public :: linsolve_opts_parse
+    public :: linsolve_csr
 
 contains
 
-    subroutine krylov_parse_opts(opts,settings)
-        ! Read a LIS option string. Only the options the native solvers
-        ! implement are accepted; any other token stops the run.
+    subroutine linsolve_opts_parse(opts,settings,stat)
+        ! Read a LIS option string. Only the options implemented here are
+        ! accepted; any other is an error (fesm_error, or stat = 1).
 
         implicit none
 
-        type(krylov_opts), intent(OUT) :: opts
-        character(len=*),  intent(IN)  :: settings
+        type(linsolve_opts), intent(OUT) :: opts
+        character(len=*),    intent(IN)  :: settings
+        integer, optional,   intent(OUT) :: stat
 
         integer :: i, ntok, ios
-        character(len=64) :: tok(64)
+        character(len=64)  :: tok(64)
+        character(len=256) :: err
 
-        call split_tokens(settings,tok,ntok)
+        if (present(stat)) stat = 0
+        err = ""
+
+        call split_tokens(settings,tok,ntok,err)
 
         i = 1
-        do while (i <= ntok)
+        do while (i <= ntok .and. len_trim(err) == 0)
 
-            if (i == ntok) call opt_error("option without a value: "//trim(tok(i)),settings)
+            if (i == ntok) then
+                call opt_error(err,"option without a value: "//trim(tok(i)),settings); exit
+            end if
 
             select case(trim(tok(i)))
 
                 case("-i")
                     select case(trim(tok(i+1)))
-                        case("cg");       opts%method = KRY_CG
-                        case("minres");   opts%method = KRY_MINRES
-                        case("bicgstab"); opts%method = KRY_BICGSTAB
-                        case("bicg");     opts%method = KRY_BICG
-                        case("bicgsafe"); opts%method = KRY_BICGSAFE
+                        case("cg");       opts%method = LS_CG
+                        case("minres");   opts%method = LS_MINRES
+                        case("bicgstab"); opts%method = LS_BICGSTAB
+                        case("bicg");     opts%method = LS_BICG
+                        case("bicgsafe"); opts%method = LS_BICGSAFE
                         case DEFAULT
-                            call opt_error("solver '"//trim(tok(i+1))//"' is not implemented "// &
+                            call opt_error(err,"solver '"//trim(tok(i+1))//"' is not implemented "// &
                                            "(native: cg, minres, bicg, bicgstab, bicgsafe)",settings)
                     end select
 
                 case("-p")
                     select case(trim(tok(i+1)))
-                        case("none");   opts%precon = KRY_PREC_NONE
-                        case("jacobi"); opts%precon = KRY_PREC_JACOBI
-                        case("ssor");   opts%precon = KRY_PREC_SSOR
-                        case("ilu");    opts%precon = KRY_PREC_ILU
+                        case("none");   opts%precon = LS_PREC_NONE
+                        case("jacobi"); opts%precon = LS_PREC_JACOBI
+                        case("ssor");   opts%precon = LS_PREC_SSOR
+                        case("ilu");    opts%precon = LS_PREC_ILU
                         case DEFAULT
-                            call opt_error("preconditioner '"//trim(tok(i+1))//"' is not implemented "// &
+                            call opt_error(err,"preconditioner '"//trim(tok(i+1))//"' is not implemented "// &
                                            "(native: none, jacobi, ssor, ilu)",settings)
                     end select
 
                 case("-ilu_fill")
                     if (trim(tok(i+1)) /= "0") &
-                        call opt_error("-ilu_fill: only ILU(0) is implemented",settings)
+                        call opt_error(err,"-ilu_fill: only ILU(0) is implemented",settings)
 
                 case("-maxiter")
                     read(tok(i+1),*,iostat=ios) opts%maxiter
-                    if (ios /= 0 .or. opts%maxiter < 1) call opt_error("bad -maxiter value",settings)
+                    if (ios /= 0 .or. opts%maxiter < 1) call opt_error(err,"bad -maxiter value",settings)
 
                 case("-tol")
                     read(tok(i+1),*,iostat=ios) opts%tol
-                    if (ios /= 0 .or. opts%tol <= 0.0_dp) call opt_error("bad -tol value",settings)
+                    if (ios /= 0 .or. opts%tol <= 0.0_dp) call opt_error(err,"bad -tol value",settings)
 
                 case("-ssor_omega")
                     read(tok(i+1),*,iostat=ios) opts%ssor_omega
                     if (ios /= 0 .or. opts%ssor_omega <= 0.0_dp .or. opts%ssor_omega >= 2.0_dp) &
-                        call opt_error("bad -ssor_omega value (0 < omega < 2)",settings)
+                        call opt_error(err,"bad -ssor_omega value (0 < omega < 2)",settings)
 
                 case("-initx_zeros")
                     select case(trim(tok(i+1)))
                         case("true","1");  opts%initx_zeros = .TRUE.
                         case("false","0"); opts%initx_zeros = .FALSE.
-                        case DEFAULT; call opt_error("bad -initx_zeros value",settings)
+                        case DEFAULT; call opt_error(err,"bad -initx_zeros value",settings)
                     end select
 
                 case DEFAULT
-                    call opt_error("option '"//trim(tok(i))//"' is not implemented",settings)
+                    call opt_error(err,"option '"//trim(tok(i))//"' is not implemented",settings)
 
             end select
 
             i = i + 2
         end do
 
-    end subroutine krylov_parse_opts
+        if (len_trim(err) > 0) &
+            call fesm_error("linsolve_opts_parse", trim(err), detail="options: "//trim(settings), stat=stat)
 
-    subroutine krylov_solve(info,x,ptr,idx,val,b,opts)
-        ! Solve Ax=b, A in CSR storage (1-based, ptr(n+1)-1 entries).
-        ! x holds the initial guess (unless opts%initx_zeros) and the solution.
+    end subroutine linsolve_opts_parse
+
+    subroutine linsolve_csr(info,x,ptr,idx,val,b,opts,stat)
+        ! Solve Ax=b, A in CSR storage (1-based, n = size(b) rows,
+        ! ptr(n+1)-1 entries). x holds the initial guess (unless
+        ! opts%initx_zeros) and the solution. Bad input or a preconditioner
+        ! that cannot be built: fesm_error, or stat = 1 and info%status =
+        ! LS_ERROR with x unchanged.
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
+        type(linsolve_info), intent(OUT)   :: info
         real(dp),          intent(INOUT) :: x(:)
         integer,  target,  intent(IN)    :: ptr(:)
         integer,  target,  intent(IN)    :: idx(:)
         real(dp), target,  intent(IN)    :: val(:)
         real(dp),          intent(IN)    :: b(:)
-        type(krylov_opts), intent(IN)    :: opts
+        type(linsolve_opts), intent(IN)    :: opts
+        integer, optional,   intent(OUT)   :: stat
 
-        type(kry_matrix) :: A
-        integer  :: n
+        type(ls_matrix) :: A
+        integer  :: n, nnz
         integer(kind=8) :: c0, c1, crate
+        character(len=256) :: err
 
         call system_clock(c0,crate)
+        if (present(stat)) stat = 0
+        err = ""
 
         n = size(b)
-        A%n   =  n
-        A%ptr => ptr(1:n+1)
-        A%idx => idx(1:ptr(n+1)-1)
-        A%val => val(1:ptr(n+1)-1)
+        if (size(x) < n .or. size(ptr) < n+1) then
+            err = "size(x) or size(ptr) too small for n = size(b) = "//itoa(n)
+        else
+            nnz = ptr(n+1)-1
+            if (ptr(1) /= 1 .or. nnz < 0 .or. size(idx) < nnz .or. size(val) < nnz) then
+                err = "bad CSR arrays: need ptr(1) = 1 and size(idx), size(val) >= ptr(n+1)-1"
+            else if (nnz > 0) then
+                if (minval(idx(1:nnz)) < 1 .or. maxval(idx(1:nnz)) > n) &
+                    err = "column index outside 1..n, n = "//itoa(n)
+            end if
+        end if
 
-        call precon_setup(A,opts)
-        if (opts%method == KRY_BICG) call build_transpose(A)
+        if (len_trim(err) == 0) then
+            A%n   =  n
+            A%ptr => ptr(1:n+1)
+            A%idx => idx(1:nnz)
+            A%val => val(1:nnz)
+            call precon_setup(A,opts,err)
+        end if
+
+        if (len_trim(err) > 0) then
+            info%status = LS_ERROR
+            call fesm_error("linsolve_csr", trim(err), stat=stat)
+            return
+        end if
+
+        if (opts%method == LS_BICG) call build_transpose(A)
 
         if (opts%initx_zeros) x(1:n) = 0.0_dp
 
         select case(opts%method)
-            case(KRY_CG);       call solve_cg(info,A,x,b,opts)
-            case(KRY_MINRES);   call solve_minres(info,A,x,b,opts)
-            case(KRY_BICGSTAB); call solve_bicgstab(info,A,x,b,opts)
-            case(KRY_BICG);     call solve_bicg(info,A,x,b,opts)
-            case(KRY_BICGSAFE); call solve_bicgsafe(info,A,x,b,opts)
+            case(LS_CG);       call solve_cg(info,A,x,b,opts)
+            case(LS_MINRES);   call solve_minres(info,A,x,b,opts)
+            case(LS_BICGSTAB); call solve_bicgstab(info,A,x,b,opts)
+            case(LS_BICG);     call solve_bicg(info,A,x,b,opts)
+            case(LS_BICGSAFE); call solve_bicgsafe(info,A,x,b,opts)
         end select
 
         call system_clock(c1)
         info%time = real(c1-c0,dp) / real(crate,dp)
 
-    end subroutine krylov_solve
+    end subroutine linsolve_csr
 
     ! ==== Solvers (LIS 2.1 algorithms) ====
 
@@ -219,11 +269,11 @@ contains
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
-        type(kry_matrix),  intent(IN)    :: A
+        type(linsolve_info), intent(OUT)   :: info
+        type(ls_matrix),  intent(IN)    :: A
         real(dp),          intent(INOUT) :: x(:)
         real(dp),          intent(IN)    :: b(:)
-        type(krylov_opts), intent(IN)    :: opts
+        type(linsolve_opts), intent(IN)    :: opts
 
         real(dp), allocatable :: r(:), z(:), p(:), q(:)
         real(dp) :: bnrm, nrm2, rho, rho_old, beta, alpha, dot_pq
@@ -241,29 +291,29 @@ contains
         do iter = 1, opts%maxiter
 
             call psolve(A,r,z)
-            rho  = kry_dot(r,z)
+            rho  = ls_dot(r,z)
             beta = rho / rho_old
             call xpay(z,beta,p)                 ! p = z + beta*p
             call matvec(A,p,q)
-            dot_pq = kry_dot(p,q)
+            dot_pq = ls_dot(p,q)
 
             if (dot_pq == 0.0_dp) then
-                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+                call set_info(info,LS_BREAKDOWN,iter,nrm2); return
             end if
 
             alpha = rho / dot_pq
             call axpy(alpha,p,x)
             call axpy(-alpha,q,r)
 
-            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            nrm2 = sqrt(ls_dot(r,r)) * bnrm
             if (opts%tol >= nrm2) then
-                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+                call set_info(info,LS_SUCCESS,iter,nrm2); return
             end if
 
             rho_old = rho
         end do
 
-        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+        call set_info(info,LS_MAXITER,opts%maxiter+1,nrm2)
 
     end subroutine solve_cg
 
@@ -274,11 +324,11 @@ contains
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
-        type(kry_matrix),  intent(IN)    :: A
+        type(linsolve_info), intent(OUT)   :: info
+        type(ls_matrix),  intent(IN)    :: A
         real(dp),          intent(INOUT) :: x(:)
         real(dp),          intent(IN)    :: b(:)
-        type(krylov_opts), intent(IN)    :: opts
+        type(linsolve_opts), intent(IN)    :: opts
 
         real(dp), allocatable :: v1(:), v2(:), v3(:), v4(:), w0(:), w1(:), w2(:)
         real(dp) :: nrm2, alpha, beta2, beta3, gamma1, gamma2, gamma3
@@ -295,11 +345,11 @@ contains
         call psolve(A,v2,v3)
         call vcopy(v3,v2)
 
-        r_euc = sqrt(kry_dot(v2,v2))
+        r_euc = sqrt(ls_dot(v2,v2))
 
         if (r_euc == 0.0_dp) then
             ! x is the solution (LIS divides by zero here)
-            call set_info(info,KRY_SUCCESS,0,0.0_dp); return
+            call set_info(info,LS_SUCCESS,0,0.0_dp); return
         end if
 
         eta    = r_euc
@@ -318,10 +368,10 @@ contains
             call vscale(1.0_dp/beta2,v2)
             call matvec(A,v2,v3)
             call psolve(A,v3,v4)
-            alpha = kry_dot(v2,v4)
+            alpha = ls_dot(v2,v4)
             call axpy(-alpha,v2,v4)
             call axpy(-beta2,v1,v4)
-            beta3 = sqrt(kry_dot(v4,v4))
+            beta3 = sqrt(ls_dot(v4,v4))
 
             ! Givens rotation of the tridiagonal matrix
             delta  = gamma2*alpha - gamma1*sigma2*beta2
@@ -339,7 +389,7 @@ contains
             r_euc = r_euc*abs(sigma3)
             nrm2  = r_euc / r0_euc
             if (nrm2 <= opts%tol) then
-                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+                call set_info(info,LS_SUCCESS,iter,nrm2); return
             end if
 
             eta = -eta*sigma3
@@ -352,7 +402,7 @@ contains
             sigma1 = sigma2; sigma2 = sigma3
         end do
 
-        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+        call set_info(info,LS_MAXITER,opts%maxiter+1,nrm2)
 
     end subroutine solve_minres
 
@@ -361,11 +411,11 @@ contains
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
-        type(kry_matrix),  intent(IN)    :: A
+        type(linsolve_info), intent(OUT)   :: info
+        type(ls_matrix),  intent(IN)    :: A
         real(dp),          intent(INOUT) :: x(:)
         real(dp),          intent(IN)    :: b(:)
-        type(krylov_opts), intent(IN)    :: opts
+        type(linsolve_opts), intent(IN)    :: opts
 
         real(dp), allocatable :: r(:), rtld(:), t(:), p(:), v(:), phat(:), shat(:)
         real(dp) :: bnrm, nrm2, alpha, beta, omega, rho, rho_old, tmpdot1, tmpdot2
@@ -389,9 +439,9 @@ contains
 
         do iter = 1, opts%maxiter
 
-            rho = kry_dot(rtld,r)
+            rho = ls_dot(rtld,r)
             if (rho == 0.0_dp) then
-                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+                call set_info(info,LS_BREAKDOWN,iter,nrm2); return
             end if
 
             if (iter == 1) then
@@ -404,40 +454,40 @@ contains
 
             call psolve(A,p,phat)
             call matvec(A,phat,v)
-            tmpdot1 = kry_dot(rtld,v)
+            tmpdot1 = ls_dot(rtld,v)
             alpha   = rho / tmpdot1
 
             call axpy(-alpha,v,r)               ! s = r - alpha*v (in r)
 
-            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            nrm2 = sqrt(ls_dot(r,r)) * bnrm
             if (nrm2 <= opts%tol) then
                 call axpy(alpha,phat,x)
-                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+                call set_info(info,LS_SUCCESS,iter,nrm2); return
             end if
 
             call psolve(A,r,shat)
             call matvec(A,shat,t)
-            tmpdot1 = kry_dot(t,r)
-            tmpdot2 = kry_dot(t,t)
+            tmpdot1 = ls_dot(t,r)
+            tmpdot2 = ls_dot(t,t)
             omega   = tmpdot1 / tmpdot2
 
             call axpy(alpha,phat,x)
             call axpy(omega,shat,x)
             call axpy(-omega,t,r)               ! r = s - omega*t
 
-            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            nrm2 = sqrt(ls_dot(r,r)) * bnrm
             if (opts%tol >= nrm2) then
-                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+                call set_info(info,LS_SUCCESS,iter,nrm2); return
             end if
 
             if (omega == 0.0_dp) then
-                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+                call set_info(info,LS_BREAKDOWN,iter,nrm2); return
             end if
 
             rho_old = rho
         end do
 
-        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+        call set_info(info,LS_MAXITER,opts%maxiter+1,nrm2)
 
     end subroutine solve_bicgstab
 
@@ -446,11 +496,11 @@ contains
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
-        type(kry_matrix),  intent(IN)    :: A
+        type(linsolve_info), intent(OUT)   :: info
+        type(ls_matrix),  intent(IN)    :: A
         real(dp),          intent(INOUT) :: x(:)
         real(dp),          intent(IN)    :: b(:)
-        type(krylov_opts), intent(IN)    :: opts
+        type(linsolve_opts), intent(IN)    :: opts
 
         real(dp), allocatable :: r(:), rtld(:), z(:), ztld(:), p(:), ptld(:), q(:), qtld(:)
         real(dp) :: bnrm, nrm2, alpha, beta, rho, rho_old, tmpdot1
@@ -472,9 +522,9 @@ contains
             call psolve(A,r,z)                  ! z    = M^-1 r
             call psolve_t(A,rtld,ztld)          ! ztld = M^-T rtld
 
-            rho = kry_dot(rtld,z)
+            rho = ls_dot(rtld,z)
             if (rho == 0.0_dp) then
-                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+                call set_info(info,LS_BREAKDOWN,iter,nrm2); return
             end if
 
             beta = rho / rho_old
@@ -483,25 +533,25 @@ contains
             call xpay(ztld,beta,ptld)           ! ptld = ztld + beta*ptld
             call matvec_t(A,ptld,qtld)          ! qtld = A^T ptld
 
-            tmpdot1 = kry_dot(ptld,q)
+            tmpdot1 = ls_dot(ptld,q)
             if (tmpdot1 == 0.0_dp) then
-                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+                call set_info(info,LS_BREAKDOWN,iter,nrm2); return
             end if
 
             alpha = rho / tmpdot1
             call axpy(alpha,p,x)
             call axpy(-alpha,q,r)
 
-            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            nrm2 = sqrt(ls_dot(r,r)) * bnrm
             if (opts%tol >= nrm2) then
-                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+                call set_info(info,LS_SUCCESS,iter,nrm2); return
             end if
 
             call axpy(-alpha,qtld,rtld)
             rho_old = rho
         end do
 
-        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+        call set_info(info,LS_MAXITER,opts%maxiter+1,nrm2)
 
     end subroutine solve_bicg
 
@@ -510,11 +560,11 @@ contains
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
-        type(kry_matrix),  intent(IN)    :: A
+        type(linsolve_info), intent(OUT)   :: info
+        type(ls_matrix),  intent(IN)    :: A
         real(dp),          intent(INOUT) :: x(:)
         real(dp),          intent(IN)    :: b(:)
-        type(krylov_opts), intent(IN)    :: opts
+        type(linsolve_opts), intent(IN)    :: opts
 
         real(dp), allocatable :: r(:), rtld(:), mr(:), amr(:), t(:), mt(:), p(:), ap(:)
         real(dp), allocatable :: y(:), u(:), au(:), z(:)
@@ -533,7 +583,7 @@ contains
         call vcopy(r,rtld)
         call psolve(A,r,mr)
         call matvec(A,mr,amr)
-        rho_old = kry_dot(rtld,r)
+        rho_old = ls_dot(rtld,r)
         call vcopy(amr,ap)
         call vcopy(mr,p)
         beta = 0.0_dp
@@ -541,13 +591,13 @@ contains
 
         do iter = 1, opts%maxiter
 
-            alpha = rho_old / kry_dot(rtld,ap)
+            alpha = rho_old / ls_dot(rtld,ap)
 
-            d_yy      = kry_dot(y,y)
-            d_amr_r   = kry_dot(amr,r)
-            d_y_r     = kry_dot(y,r)
-            d_amr_y   = kry_dot(amr,y)
-            d_amr_amr = kry_dot(amr,amr)
+            d_yy      = ls_dot(y,y)
+            d_amr_r   = ls_dot(amr,r)
+            d_y_r     = ls_dot(y,r)
+            d_amr_y   = ls_dot(amr,y)
+            d_amr_amr = ls_dot(amr,amr)
             if (iter == 1) then
                 qsi = d_amr_r / d_amr_amr
                 eta = 0.0_dp
@@ -579,14 +629,14 @@ contains
             call axpy(-alpha,ap,r)              ! r = r - alpha*ap - y
             call axpy(-1.0_dp,y,r)
 
-            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            nrm2 = sqrt(ls_dot(r,r)) * bnrm
             if (opts%tol >= nrm2) then
-                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+                call set_info(info,LS_SUCCESS,iter,nrm2); return
             end if
 
-            rho = kry_dot(rtld,r)
+            rho = ls_dot(rtld,r)
             if (rho == 0.0_dp) then
-                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+                call set_info(info,LS_BREAKDOWN,iter,nrm2); return
             end if
 
             beta = (rho/rho_old) * (alpha/qsi)
@@ -602,7 +652,7 @@ contains
             rho_old = rho
         end do
 
-        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+        call set_info(info,LS_MAXITER,opts%maxiter+1,nrm2)
 
     end subroutine solve_bicgsafe
 
@@ -612,8 +662,8 @@ contains
 
         implicit none
 
-        type(krylov_info), intent(OUT)   :: info
-        type(kry_matrix),  intent(IN)    :: A
+        type(linsolve_info), intent(OUT)   :: info
+        type(ls_matrix),  intent(IN)    :: A
         real(dp),          intent(IN)    :: x(:)
         real(dp),          intent(IN)    :: b(:)
         real(dp),          intent(OUT)   :: r(:)
@@ -625,7 +675,7 @@ contains
         call matvec(A,x,r)
         call xpay(b,-1.0_dp,r)                  ! r = b - A x
 
-        nrm2 = sqrt(kry_dot(r,r))
+        nrm2 = sqrt(ls_dot(r,r))
         if (nrm2 == 0.0_dp) then
             bnrm = 1.0_dp
         else
@@ -634,12 +684,12 @@ contains
         nrm2 = nrm2*bnrm
 
         done = (nrm2 <= abs(tol))
-        if (done) call set_info(info,KRY_SUCCESS,1,nrm2)
+        if (done) call set_info(info,LS_SUCCESS,1,nrm2)
 
     end function initial_residual
 
     subroutine set_info(info,status,iter,resid)
-        type(krylov_info), intent(INOUT) :: info
+        type(linsolve_info), intent(INOUT) :: info
         integer,  intent(IN) :: status, iter
         real(dp), intent(IN) :: resid
         info%status = status
@@ -649,20 +699,21 @@ contains
 
     ! ==== Preconditioners ====
 
-    subroutine precon_setup(A,opts)
+    subroutine precon_setup(A,opts,err)
 
         implicit none
 
-        type(kry_matrix),  intent(INOUT) :: A
-        type(krylov_opts), intent(IN)    :: opts
+        type(ls_matrix),     intent(INOUT) :: A
+        type(linsolve_opts), intent(IN)    :: opts
+        character(len=*),    intent(INOUT) :: err
 
         integer  :: i, k
         real(dp) :: d
 
         A%precon = opts%precon
-        if (A%precon == KRY_PREC_NONE) return
-        if (A%precon == KRY_PREC_ILU) then
-            call ilu_setup(A); return
+        if (A%precon == LS_PREC_NONE) return
+        if (A%precon == LS_PREC_ILU) then
+            call ilu_setup(A,err); return
         end if
 
         allocate(A%wd(A%n))
@@ -678,15 +729,15 @@ contains
         !$omp end parallel do
 
         if (any(A%wd == 0.0_dp)) then
-            write(*,*) "solver_krylov:: Error: zero diagonal entry, the "// &
-                       "Jacobi/SSOR preconditioner is undefined. Rows: ", count(A%wd == 0.0_dp)
-            stop "solver_krylov: zero diagonal"
+            err = "zero diagonal entry in "//itoa(count(A%wd == 0.0_dp))// &
+                  " rows: the Jacobi/SSOR preconditioner is undefined"
+            return
         end if
 
         select case(A%precon)
-            case(KRY_PREC_JACOBI)
+            case(LS_PREC_JACOBI)
                 A%wd = 1.0_dp / A%wd
-            case(KRY_PREC_SSOR)
+            case(LS_PREC_SSOR)
                 A%wd = 1.0_dp / (opts%ssor_omega*A%wd)
         end select
 
@@ -697,7 +748,7 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: r(:)
         real(dp),         intent(OUT) :: z(:)
 
@@ -705,20 +756,20 @@ contains
 
         select case(A%precon)
 
-            case(KRY_PREC_NONE)
+            case(LS_PREC_NONE)
                 call vcopy(r,z)
 
-            case(KRY_PREC_JACOBI)
+            case(LS_PREC_JACOBI)
                 !$omp parallel do private(i) schedule(static)
                 do i = 1, A%n
                     z(i) = r(i)*A%wd(i)
                 end do
                 !$omp end parallel do
 
-            case(KRY_PREC_SSOR)
+            case(LS_PREC_SSOR)
                 call ssor_block_solve(A,r,z)
 
-            case(KRY_PREC_ILU)
+            case(LS_PREC_ILU)
                 call ilu_block_solve(A,r,z)
 
         end select
@@ -730,16 +781,16 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: r(:)
         real(dp),         intent(OUT) :: z(:)
 
         select case(A%precon)
-            case(KRY_PREC_NONE, KRY_PREC_JACOBI)
+            case(LS_PREC_NONE, LS_PREC_JACOBI)
                 call psolve(A,r,z)              ! M = M^T
-            case(KRY_PREC_SSOR)
+            case(LS_PREC_SSOR)
                 call ssor_block_solve_t(A,r,z)
-            case(KRY_PREC_ILU)
+            case(LS_PREC_ILU)
                 call ilu_block_solve_t(A,r,z)
         end select
 
@@ -747,24 +798,24 @@ contains
 
     subroutine ssor_block_solve(A,r,z)
         ! Block SSOR, M = (D/w + L)(I + w D^-1 U) on each fixed block of
-        ! KRY_PREC_BLOCK rows, couplings to other blocks dropped (as LIS does
+        ! LS_PREC_BLOCK rows, couplings to other blocks dropped (as LIS does
         ! per thread block in lis_matrix_solve_csr, LIS_MATRIX_SSOR).
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: r(:)
         real(dp),         intent(OUT) :: z(:)
 
         integer  :: nblk, ib, is, ie, i, k, j
         real(dp) :: t
 
-        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+        nblk = (A%n + LS_PREC_BLOCK - 1) / LS_PREC_BLOCK
 
         !$omp parallel do private(ib,is,ie,i,k,j,t) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_PREC_BLOCK + 1
-            ie = min(ib*KRY_PREC_BLOCK,A%n)
+            is = (ib-1)*LS_PREC_BLOCK + 1
+            ie = min(ib*LS_PREC_BLOCK,A%n)
 
             ! Forward sweep: (D/w + L) y = r
             do i = is, ie
@@ -797,7 +848,7 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: r(:)
         real(dp),         intent(OUT) :: z(:)
 
@@ -806,12 +857,12 @@ contains
 
         call vcopy(r,z)
 
-        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+        nblk = (A%n + LS_PREC_BLOCK - 1) / LS_PREC_BLOCK
 
         !$omp parallel do private(ib,is,ie,i,k,j,t) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_PREC_BLOCK + 1
-            ie = min(ib*KRY_PREC_BLOCK,A%n)
+            is = (ib-1)*LS_PREC_BLOCK + 1
+            ie = min(ib*LS_PREC_BLOCK,A%n)
 
             ! (I + U^T w D^-1) y = r
             do i = is, ie
@@ -836,15 +887,16 @@ contains
 
     end subroutine ssor_block_solve_t
 
-    subroutine ilu_setup(A)
-        ! ILU(0) on each fixed block of KRY_PREC_BLOCK rows: the sparsity of A
+    subroutine ilu_setup(A,err)
+        ! ILU(0) on each fixed block of LS_PREC_BLOCK rows: the sparsity of A
         ! restricted to the block, factorised row by row (IKJ, as LIS
         ! lis_numerical_fact_csr with fill level 0 on one thread block).
         ! Blocks are independent; each is factorised by one thread.
 
         implicit none
 
-        type(kry_matrix), intent(INOUT) :: A
+        type(ls_matrix),  intent(INOUT) :: A
+        character(len=*), intent(INOUT) :: err
 
         integer  :: n, nblk, ib, is, ie, i, k, j, kl, ku, nl, nu, jrow, kk, col, jpos, m
         integer,  allocatable :: jw(:)
@@ -853,14 +905,14 @@ contains
         real(dp) :: vtmp
 
         n    = A%n
-        nblk = (n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+        nblk = (n + LS_PREC_BLOCK - 1) / LS_PREC_BLOCK
 
         ! Pattern: strictly lower / upper entries of each row inside its block
         allocate(A%l_ptr(n+1), A%u_ptr(n+1))
         A%l_ptr(1) = 1; A%u_ptr(1) = 1
         do i = 1, n
-            is = ((i-1)/KRY_PREC_BLOCK)*KRY_PREC_BLOCK + 1
-            ie = min(is+KRY_PREC_BLOCK-1,n)
+            is = ((i-1)/LS_PREC_BLOCK)*LS_PREC_BLOCK + 1
+            ie = min(is+LS_PREC_BLOCK-1,n)
             nl = 0; nu = 0
             do k = A%ptr(i), A%ptr(i+1)-1
                 j = A%idx(k)
@@ -877,8 +929,8 @@ contains
 
         !$omp parallel do private(ib,is,ie,i,k,j,kl,ku,jrow,kk,col,jpos,m,itmp,vtmp) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_PREC_BLOCK + 1
-            ie = min(ib*KRY_PREC_BLOCK,n)
+            is = (ib-1)*LS_PREC_BLOCK + 1
+            ie = min(ib*LS_PREC_BLOCK,n)
 
             do i = is, ie
 
@@ -949,11 +1001,8 @@ contains
         end do
         !$omp end parallel do
 
-        if (any(d == 0.0_dp)) then
-            write(*,*) "solver_krylov:: Error: zero pivot in the ILU(0) factorisation. Rows: ", &
-                       count(d == 0.0_dp)
-            stop "solver_krylov: zero ILU pivot"
-        end if
+        if (any(d == 0.0_dp)) &
+            err = "zero pivot in the ILU(0) factorisation in "//itoa(count(d == 0.0_dp))//" rows"
 
     end subroutine ilu_setup
 
@@ -962,19 +1011,19 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: r(:)
         real(dp),         intent(OUT) :: z(:)
 
         integer  :: nblk, ib, is, ie, i, k
         real(dp) :: t
 
-        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+        nblk = (A%n + LS_PREC_BLOCK - 1) / LS_PREC_BLOCK
 
         !$omp parallel do private(ib,is,ie,i,k,t) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_PREC_BLOCK + 1
-            ie = min(ib*KRY_PREC_BLOCK,A%n)
+            is = (ib-1)*LS_PREC_BLOCK + 1
+            ie = min(ib*LS_PREC_BLOCK,A%n)
             do i = is, ie
                 t = r(i)
                 do k = A%l_ptr(i), A%l_ptr(i+1)-1
@@ -999,7 +1048,7 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: r(:)
         real(dp),         intent(OUT) :: z(:)
 
@@ -1007,12 +1056,12 @@ contains
 
         call vcopy(r,z)
 
-        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+        nblk = (A%n + LS_PREC_BLOCK - 1) / LS_PREC_BLOCK
 
         !$omp parallel do private(ib,is,ie,i,k) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_PREC_BLOCK + 1
-            ie = min(ib*KRY_PREC_BLOCK,A%n)
+            is = (ib-1)*LS_PREC_BLOCK + 1
+            ie = min(ib*LS_PREC_BLOCK,A%n)
             do i = is, ie
                 z(i) = A%wd(i)*z(i)
                 do k = A%u_ptr(i), A%u_ptr(i+1)-1
@@ -1031,8 +1080,8 @@ contains
 
     ! ==== Vector and matrix kernels ====
 
-    function kry_dot(x,y) result(s)
-        ! Inner product with a fixed summation order: chunks of KRY_CHUNK
+    function ls_dot(x,y) result(s)
+        ! Inner product with a fixed summation order: chunks of LS_CHUNK
         ! elements summed in index order, then the chunk sums in chunk order.
 
         implicit none
@@ -1046,13 +1095,13 @@ contains
         real(dp), allocatable :: part(:)
 
         n      = size(x)
-        nchunk = (n + KRY_CHUNK - 1) / KRY_CHUNK
+        nchunk = (n + LS_CHUNK - 1) / LS_CHUNK
         allocate(part(nchunk))
 
         !$omp parallel do private(c,i,acc) schedule(static)
         do c = 1, nchunk
             acc = 0.0_dp
-            do i = (c-1)*KRY_CHUNK+1, min(c*KRY_CHUNK,n)
+            do i = (c-1)*LS_CHUNK+1, min(c*LS_CHUNK,n)
                 acc = acc + x(i)*y(i)
             end do
             part(c) = acc
@@ -1064,14 +1113,14 @@ contains
             s = s + part(c)
         end do
 
-    end function kry_dot
+    end function ls_dot
 
     subroutine matvec(A,x,y)
         ! y = A x, each row summed in storage order
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: x(:)
         real(dp),         intent(OUT) :: y(:)
 
@@ -1096,7 +1145,7 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(INOUT) :: A
+        type(ls_matrix), intent(INOUT) :: A
 
         integer :: n, nnz, i, k, j
         integer, allocatable :: next(:)
@@ -1131,7 +1180,7 @@ contains
 
         implicit none
 
-        type(kry_matrix), intent(IN)  :: A
+        type(ls_matrix), intent(IN)  :: A
         real(dp),         intent(IN)  :: x(:)
         real(dp),         intent(OUT) :: y(:)
 
@@ -1221,10 +1270,19 @@ contains
 
     ! ==== Option string helpers ====
 
-    subroutine split_tokens(str,tok,ntok)
-        character(len=*),  intent(IN)  :: str
-        character(len=64), intent(OUT) :: tok(:)
-        integer,           intent(OUT) :: ntok
+    function itoa(i) result(str)
+        integer, intent(IN) :: i
+        character(len=:), allocatable :: str
+        character(len=16) :: buf
+        write(buf,"(i0)") i
+        str = trim(buf)
+    end function itoa
+
+    subroutine split_tokens(str,tok,ntok,err)
+        character(len=*),  intent(IN)    :: str
+        character(len=64), intent(OUT)   :: tok(:)
+        integer,           intent(OUT)   :: ntok
+        character(len=*),  intent(INOUT) :: err
         integer :: i, i0, n
         n = len_trim(str); ntok = 0; i = 1
         do while (i <= n)
@@ -1237,16 +1295,18 @@ contains
                 i = i + 1
             end do
             ntok = ntok + 1
-            if (ntok > size(tok)) call opt_error("too many tokens",str)
+            if (ntok > size(tok)) then
+                call opt_error(err,"too many tokens",str); ntok = size(tok); return
+            end if
             tok(ntok) = str(i0:i-1)
         end do
     end subroutine split_tokens
 
-    subroutine opt_error(msg,settings)
-        character(len=*), intent(IN) :: msg, settings
-        write(*,*) "solver_krylov:: Error: ", trim(msg)
-        write(*,*) "solver_krylov:: settings: ", trim(settings)
-        stop "solver_krylov: bad solver options"
+    subroutine opt_error(err,msg,settings)
+        ! Keep the first error
+        character(len=*), intent(INOUT) :: err
+        character(len=*), intent(IN)    :: msg, settings
+        if (len_trim(err) == 0) err = msg
     end subroutine opt_error
 
-end module solver_krylov
+end module fesm_linsolve

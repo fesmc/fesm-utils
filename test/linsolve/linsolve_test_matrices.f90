@@ -1,5 +1,5 @@
-module krylov_test_matrices
-    ! Test matrices for solver_krylov on a 2D grid like an ice-sheet model's:
+module linsolve_test_matrices
+    ! Test matrices for fesm_linsolve on a 2D grid like an ice-sheet model's:
     !   spd    : variable-coefficient diffusion + drag (SSA energy-like, SPD)
     !   negdef : the spd matrix negated, with identity rows on the border
     !            (mixed-sign diagonal, like the SSA residual formulation)
@@ -133,4 +133,4 @@ contains
 
     end subroutine build_grid
 
-end module krylov_test_matrices
+end module linsolve_test_matrices

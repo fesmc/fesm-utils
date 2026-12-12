@@ -5,19 +5,19 @@ All notable changes to fesm-utils are documented here.
 ## [Unreleased]
 
 ### Added
-- **solver_krylov** (from Yelmo): Krylov solvers for sparse systems in CSR storage whose results do not
-  depend on the number of OpenMP threads. CG, MINRES and BiCGSTAB with Jacobi or SSOR preconditioning,
-  following the LIS 2.1 algorithms and reading LIS option strings (`krylov_parse_opts`,
-  `krylov_solve(info, x, ptr, idx, val, b, opts)`). Inner products sum fixed chunks of rows in a fixed
-  order and SSOR works on fixed row blocks, where LIS sums per thread and uses one SSOR block per thread.
-  `make check-solver-krylov` (bit-identical on 1, 2, 4 and 7 threads; solution error);
-  `make test-solver-krylov-lis` compares with LIS (needs `make lis`).
-- **solver_krylov**: BiCG (`-i bicg`, lis_bicg), with A^T applied from a transpose built in CSR and the
-  transposed block SSOR; both sum in a fixed order.
-- **solver_krylov**: BiCGSafe (`-i bicgsafe`, lis_bicgsafe).
-- **solver_krylov**: ILU(0) preconditioner (`-p ilu`, `-ilu_fill 0`; LIS ILU(k) with fill level 0) on the
-  same fixed row blocks as SSOR, renamed `KRY_SSOR_BLOCK` -> `KRY_PREC_BLOCK` (4096 rows). With one block it
-  matches LIS on one thread; with more blocks it takes more iterations (test matrix, n = 33127: CG 161 vs 105).
+- **fesm_linsolve** (from Yelmo's solver_krylov): Krylov solvers for sparse systems in CSR storage whose results
+  do not depend on the number of OpenMP threads, a replacement for the LIS subset the models use. CG, MINRES,
+  BiCG, BiCGSTAB and BiCGSafe with Jacobi, SSOR or ILU(0) preconditioning, following the LIS 2.1 algorithms
+  (convergence test, return codes) and reading LIS option strings:
+  `linsolve_opts_parse(opts, "-i bicgstab -p ilu -tol 1e-10" [, stat])`,
+  `linsolve_csr(info, x, ptr, idx, val, b, opts [, stat])` (1-based CSR, `info%iter/status/resid/time`). Inner
+  products sum fixed chunks of rows in a fixed order, SSOR and ILU(0) work on fixed blocks of `LS_PREC_BLOCK`
+  (4096) rows and A^T x uses a CSR transpose, where LIS sums per thread and preconditions per thread block.
+  With one block SSOR and ILU(0) match LIS on one thread; with more blocks they take more iterations (test
+  matrix, n = 33127, CG-ILU: 161 vs 105). Bad options or input and a zero diagonal or ILU pivot call
+  `fesm_error`, or return `stat = 1` (`info%status = LS_ERROR`). `make check-linsolve` (bit-identical on 1, 2,
+  4 and 7 threads, solution error, error handling); `make test-linsolve-lis` compares with LIS (needs
+  `make lis`).
 
 ## [v1.5] - 2026-11-17
 
