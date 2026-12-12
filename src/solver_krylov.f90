@@ -2,8 +2,8 @@ module solver_krylov
     ! Krylov solvers for sparse linear systems Ax=b in CSR storage, with
     ! results that do not depend on the number of OpenMP threads.
     !
-    ! The algorithms follow LIS 2.1 (lis_cg, lis_minres, lis_bicgstab and the
-    ! Jacobi and SSOR preconditioners), including its convergence test
+    ! The algorithms follow LIS 2.1 (lis_cg, lis_minres, lis_bicg, lis_bicgstab
+    ! and the Jacobi and SSOR preconditioners), including its convergence test
     ! ||r_k||_2 <= tol*||r_0||_2 and return codes, so that a LIS option string
     ! ("-i cg -p jacobi -maxiter 100 -tol 1e-3 -initx_zeros false") gives the
     ! same method. What differs is the order of the floating-point sums:
@@ -13,7 +13,9 @@ module solver_krylov
     !     depend on the threads, only on n.
     !   - SSOR is block SSOR on fixed blocks of KRY_SSOR_BLOCK rows (LIS uses
     !     one block per thread, so its preconditioner changes with the threads).
-    !   - The matrix-vector product sums each row in storage order.
+    !   - The matrix-vector product sums each row in storage order. The
+    !     transposed product (BiCG) uses the transpose built in CSR, each of its
+    !     rows in the order of the original rows (LIS sums per thread).
     !
     ! All other operations are element-wise and exact in any order.
 
@@ -35,6 +37,7 @@ module solver_krylov
     integer, parameter :: KRY_CG       = 1
     integer, parameter :: KRY_MINRES   = 2
     integer, parameter :: KRY_BICGSTAB = 3
+    integer, parameter :: KRY_BICG     = 4
 
     integer, parameter :: KRY_PREC_NONE   = 0
     integer, parameter :: KRY_PREC_JACOBI = 1
@@ -64,12 +67,15 @@ module solver_krylov
         real(dp), pointer, contiguous :: val(:) => null()
         integer  :: precon
         real(dp), allocatable :: wd(:)          ! Jacobi: 1/d; SSOR: 1/(omega*d)
+        ! Transpose in CSR (BiCG only)
+        integer,  allocatable :: ptr_t(:), idx_t(:)
+        real(dp), allocatable :: val_t(:)
     end type
 
     private
     public :: KRY_CHUNK, KRY_SSOR_BLOCK
     public :: KRY_SUCCESS, KRY_BREAKDOWN, KRY_MAXITER
-    public :: KRY_CG, KRY_MINRES, KRY_BICGSTAB
+    public :: KRY_CG, KRY_MINRES, KRY_BICGSTAB, KRY_BICG
     public :: KRY_PREC_NONE, KRY_PREC_JACOBI, KRY_PREC_SSOR
     public :: krylov_opts, krylov_info
     public :: krylov_parse_opts
@@ -104,9 +110,10 @@ contains
                         case("cg");       opts%method = KRY_CG
                         case("minres");   opts%method = KRY_MINRES
                         case("bicgstab"); opts%method = KRY_BICGSTAB
+                        case("bicg");     opts%method = KRY_BICG
                         case DEFAULT
                             call opt_error("solver '"//trim(tok(i+1))//"' is not implemented "// &
-                                           "(native: cg, minres, bicgstab)",settings)
+                                           "(native: cg, minres, bicg, bicgstab)",settings)
                     end select
 
                 case("-p")
@@ -176,6 +183,7 @@ contains
         A%val => val(1:ptr(n+1)-1)
 
         call precon_setup(A,opts)
+        if (opts%method == KRY_BICG) call build_transpose(A)
 
         if (opts%initx_zeros) x(1:n) = 0.0_dp
 
@@ -183,6 +191,7 @@ contains
             case(KRY_CG);       call solve_cg(info,A,x,b,opts)
             case(KRY_MINRES);   call solve_minres(info,A,x,b,opts)
             case(KRY_BICGSTAB); call solve_bicgstab(info,A,x,b,opts)
+            case(KRY_BICG);     call solve_bicg(info,A,x,b,opts)
         end select
 
         call system_clock(c1)
@@ -419,6 +428,70 @@ contains
 
     end subroutine solve_bicgstab
 
+    subroutine solve_bicg(info,A,x,b,opts)
+        ! Preconditioned BiCG, shadow residual = r0 (lis_bicg)
+
+        implicit none
+
+        type(krylov_info), intent(OUT)   :: info
+        type(kry_matrix),  intent(IN)    :: A
+        real(dp),          intent(INOUT) :: x(:)
+        real(dp),          intent(IN)    :: b(:)
+        type(krylov_opts), intent(IN)    :: opts
+
+        real(dp), allocatable :: r(:), rtld(:), z(:), ztld(:), p(:), ptld(:), q(:), qtld(:)
+        real(dp) :: bnrm, nrm2, alpha, beta, rho, rho_old, tmpdot1
+        integer  :: n, iter
+
+        n = A%n
+        allocate(r(n),rtld(n),z(n),ztld(n),p(n),ptld(n),q(n),qtld(n))
+
+        if (initial_residual(info,A,x,b,r,bnrm,opts%tol)) return
+
+        call vcopy(r,rtld)
+        call vset(p,0.0_dp)
+        call vset(ptld,0.0_dp)
+        rho_old = 1.0_dp
+        nrm2    = 1.0_dp
+
+        do iter = 1, opts%maxiter
+
+            call psolve(A,r,z)                  ! z    = M^-1 r
+            call psolve_t(A,rtld,ztld)          ! ztld = M^-T rtld
+
+            rho = kry_dot(rtld,z)
+            if (rho == 0.0_dp) then
+                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+            end if
+
+            beta = rho / rho_old
+            call xpay(z,beta,p)                 ! p    = z + beta*p
+            call matvec(A,p,q)                  ! q    = A p
+            call xpay(ztld,beta,ptld)           ! ptld = ztld + beta*ptld
+            call matvec_t(A,ptld,qtld)          ! qtld = A^T ptld
+
+            tmpdot1 = kry_dot(ptld,q)
+            if (tmpdot1 == 0.0_dp) then
+                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+            end if
+
+            alpha = rho / tmpdot1
+            call axpy(alpha,p,x)
+            call axpy(-alpha,q,r)
+
+            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            if (opts%tol >= nrm2) then
+                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+            end if
+
+            call axpy(-alpha,qtld,rtld)
+            rho_old = rho
+        end do
+
+        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+
+    end subroutine solve_bicg
+
     logical function initial_residual(info,A,x,b,r,bnrm,tol) result(done)
         ! r = b - A x and bnrm = 1/||r||_2 (lis_solver_get_initial_residual,
         ! conv_cond nrm2_r). done = .TRUE. if x already meets the tolerance.
@@ -532,6 +605,24 @@ contains
 
     end subroutine psolve
 
+    subroutine psolve_t(A,r,z)
+        ! z = M^-T r
+
+        implicit none
+
+        type(kry_matrix), intent(IN)  :: A
+        real(dp),         intent(IN)  :: r(:)
+        real(dp),         intent(OUT) :: z(:)
+
+        select case(A%precon)
+            case(KRY_PREC_NONE, KRY_PREC_JACOBI)
+                call psolve(A,r,z)              ! M = M^T
+            case(KRY_PREC_SSOR)
+                call ssor_block_solve_t(A,r,z)
+        end select
+
+    end subroutine psolve_t
+
     subroutine ssor_block_solve(A,r,z)
         ! Block SSOR, M = (D/w + L)(I + w D^-1 U) on each fixed block of
         ! KRY_SSOR_BLOCK rows, couplings to other blocks dropped (as LIS does
@@ -576,6 +667,52 @@ contains
         !$omp end parallel do
 
     end subroutine ssor_block_solve
+
+    subroutine ssor_block_solve_t(A,r,z)
+        ! Transposed block SSOR, M^T = (I + U^T w D^-1)(D/w + L^T) on the same
+        ! blocks, in the column-oriented form of LIS (lis_matrix_solveh_csr,
+        ! LIS_MATRIX_SSOR): each block is swept by one thread in row order.
+
+        implicit none
+
+        type(kry_matrix), intent(IN)  :: A
+        real(dp),         intent(IN)  :: r(:)
+        real(dp),         intent(OUT) :: z(:)
+
+        integer  :: nblk, ib, is, ie, i, k, j
+        real(dp) :: t
+
+        call vcopy(r,z)
+
+        nblk = (A%n + KRY_SSOR_BLOCK - 1) / KRY_SSOR_BLOCK
+
+        !$omp parallel do private(ib,is,ie,i,k,j,t) schedule(static)
+        do ib = 1, nblk
+            is = (ib-1)*KRY_SSOR_BLOCK + 1
+            ie = min(ib*KRY_SSOR_BLOCK,A%n)
+
+            ! (I + U^T w D^-1) y = r
+            do i = is, ie
+                t = z(i)*A%wd(i)
+                do k = A%ptr(i), A%ptr(i+1)-1
+                    j = A%idx(k)
+                    if (j > i .and. j <= ie) z(j) = z(j) - A%val(k)*t
+                end do
+            end do
+
+            ! (D/w + L^T) z = y
+            do i = ie, is, -1
+                t    = z(i)*A%wd(i)
+                z(i) = t
+                do k = A%ptr(i), A%ptr(i+1)-1
+                    j = A%idx(k)
+                    if (j >= is .and. j < i) z(j) = z(j) - A%val(k)*t
+                end do
+            end do
+        end do
+        !$omp end parallel do
+
+    end subroutine ssor_block_solve_t
 
     ! ==== Vector and matrix kernels ====
 
@@ -637,6 +774,66 @@ contains
         !$omp end parallel do
 
     end subroutine matvec
+
+    subroutine build_transpose(A)
+        ! A^T in CSR: row j of A^T holds column j of A, in the order of the
+        ! rows of A (serial, O(nnz))
+
+        implicit none
+
+        type(kry_matrix), intent(INOUT) :: A
+
+        integer :: n, nnz, i, k, j
+        integer, allocatable :: next(:)
+
+        n   = A%n
+        nnz = A%ptr(n+1)-1
+        allocate(A%ptr_t(n+1), A%idx_t(nnz), A%val_t(nnz), next(n))
+
+        A%ptr_t = 0
+        do k = 1, nnz
+            A%ptr_t(A%idx(k)+1) = A%ptr_t(A%idx(k)+1) + 1
+        end do
+        A%ptr_t(1) = 1
+        do j = 1, n
+            A%ptr_t(j+1) = A%ptr_t(j+1) + A%ptr_t(j)
+        end do
+
+        next = A%ptr_t(1:n)
+        do i = 1, n
+            do k = A%ptr(i), A%ptr(i+1)-1
+                j = A%idx(k)
+                A%idx_t(next(j)) = i
+                A%val_t(next(j)) = A%val(k)
+                next(j) = next(j) + 1
+            end do
+        end do
+
+    end subroutine build_transpose
+
+    subroutine matvec_t(A,x,y)
+        ! y = A^T x, row-wise over the stored transpose
+
+        implicit none
+
+        type(kry_matrix), intent(IN)  :: A
+        real(dp),         intent(IN)  :: x(:)
+        real(dp),         intent(OUT) :: y(:)
+
+        integer  :: i, k
+        real(dp) :: t
+
+        !$omp parallel do private(i,k,t) schedule(static)
+        do i = 1, A%n
+            t = 0.0_dp
+            do k = A%ptr_t(i), A%ptr_t(i+1)-1
+                t = t + A%val_t(k)*x(A%idx_t(k))
+            end do
+            y(i) = t
+        end do
+        !$omp end parallel do
+
+    end subroutine matvec_t
 
     subroutine axpy(a,x,y)
         ! y = y + a*x

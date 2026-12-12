@@ -33,6 +33,15 @@ program test_solver_krylov_lis
     call build_matrix("nonsym",ptr,idx,val,b,xtrue)
     call run_case("nonsym", "-i bicgstab -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicgstab -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+
+    ! Small grid, one preconditioner block: SSOR as LIS on one thread
+    call build_matrix("spd",ptr,idx,val,b,xtrue,small=.TRUE.)
+    call run_case("spd small",    "-i cg -p ssor -maxiter 2000 -tol 1.0e-10 -initx_zeros true", oneblock=.TRUE.)
+    call build_matrix("nonsym",ptr,idx,val,b,xtrue,small=.TRUE.)
+    call run_case("nonsym small", "-i bicgstab -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
+    call run_case("nonsym small", "-i bicg -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym small", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
 
     call lis_finalize(ierr)
 
@@ -46,9 +55,10 @@ program test_solver_krylov_lis
 
 contains
 
-    subroutine run_case(name,settings)
+    subroutine run_case(name,settings,oneblock)
 
         character(len=*), intent(IN) :: name, settings
+        logical, optional, intent(IN) :: oneblock
 
         type(krylov_opts) :: opts
         type(krylov_info) :: info
@@ -80,8 +90,10 @@ contains
         else
             call check(dlis < 1e-6_dp, "solution within 1e-6 of LIS")
         end if
-        ! Block preconditioners: LIS on 1 thread uses one block, native fixed blocks
+        ! Block preconditioners: LIS on 1 thread uses one block, native fixed
+        ! blocks; the same only if the matrix fits in one block
         blocked = (opts%precon == KRY_PREC_SSOR)
+        if (present(oneblock)) blocked = blocked .and. .not. oneblock
         if (.not. blocked) &
             call check(abs(iter_lis - info%iter) <= max(2, info%iter/20), "iterations within 5% of LIS")
 

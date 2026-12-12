@@ -12,6 +12,8 @@ All notable changes to fesm-utils are documented here.
   order and SSOR works on fixed row blocks, where LIS sums per thread and uses one SSOR block per thread.
   `make check-solver-krylov` (bit-identical on 1, 2, 4 and 7 threads; solution error);
   `make test-solver-krylov-lis` compares with LIS (needs `make lis`).
+- **solver_krylov**: BiCG (`-i bicg`, lis_bicg), with A^T applied from a transpose built in CSR and the
+  transposed block SSOR; both sum in a fixed order.
 
 ## [v1.5] - 2026-11-17
 

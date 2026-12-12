@@ -8,19 +8,42 @@ module krylov_test_matrices
     implicit none
 
     integer, parameter :: dp = kind(1.0d0)
-    integer, parameter :: nx = 211, ny = 157            ! n = 33127, not a multiple of the block sizes
+    ! Default grid: n = 33127, not a multiple of the chunk and block sizes.
+    ! The small grid (n = 3233) fits in one preconditioner block, so SSOR and
+    ! ILU match LIS on one thread.
+    integer, parameter :: nx = 211, ny = 157
+    integer, parameter :: nx_small = 61, ny_small = 53
 
     private
-    public :: nx, ny, build_matrix
+    public :: nx, ny, nx_small, ny_small, build_matrix
 
 contains
 
-    subroutine build_matrix(kind,ptr,idx,val,b,xtrue)
-        ! 5-point stencil on nx x ny, row n = (j-1)*nx + i; b = A xtrue
+    subroutine build_matrix(kind,ptr,idx,val,b,xtrue,small)
+        ! 5-point stencil on nx x ny (or the small grid), row n = (j-1)*nx + i;
+        ! b = A xtrue
 
         character(len=*),      intent(IN)  :: kind
         integer,  allocatable, intent(OUT) :: ptr(:), idx(:)
         real(dp), allocatable, intent(OUT) :: val(:), b(:), xtrue(:)
+        logical,  optional,    intent(IN)  :: small
+
+        if (present(small)) then
+            if (small) then
+                call build_grid(kind,ptr,idx,val,b,xtrue,nx_small,ny_small)
+                return
+            end if
+        end if
+        call build_grid(kind,ptr,idx,val,b,xtrue,nx,ny)
+
+    end subroutine build_matrix
+
+    subroutine build_grid(kind,ptr,idx,val,b,xtrue,nx,ny)
+
+        character(len=*),      intent(IN)  :: kind
+        integer,  allocatable, intent(OUT) :: ptr(:), idx(:)
+        real(dp), allocatable, intent(OUT) :: val(:), b(:), xtrue(:)
+        integer,               intent(IN)  :: nx, ny
 
         integer  :: i, j, n, r, k, c, nn
         real(dp) :: kx(0:nx,ny), ky(nx,0:ny), beta(nx,ny), ux(nx,ny), uy(nx,ny)
@@ -108,6 +131,6 @@ contains
             end do
         end do
 
-    end subroutine build_matrix
+    end subroutine build_grid
 
 end module krylov_test_matrices
