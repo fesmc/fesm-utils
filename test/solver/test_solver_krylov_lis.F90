@@ -34,6 +34,8 @@ program test_solver_krylov_lis
     call run_case("nonsym", "-i bicgstab -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicgstab -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicgsafe -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicgsafe -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
 
     ! Small grid, one preconditioner block: SSOR as LIS on one thread
     call build_matrix("spd",ptr,idx,val,b,xtrue,small=.TRUE.)
@@ -42,6 +44,7 @@ program test_solver_krylov_lis
     call run_case("nonsym small", "-i bicgstab -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
     call run_case("nonsym small", "-i bicg -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym small", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
+    call run_case("nonsym small", "-i bicgsafe -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
 
     call lis_finalize(ierr)
 

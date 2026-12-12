@@ -2,8 +2,8 @@ module solver_krylov
     ! Krylov solvers for sparse linear systems Ax=b in CSR storage, with
     ! results that do not depend on the number of OpenMP threads.
     !
-    ! The algorithms follow LIS 2.1 (lis_cg, lis_minres, lis_bicg, lis_bicgstab
-    ! and the Jacobi and SSOR preconditioners), including its convergence test
+    ! The algorithms follow LIS 2.1 (lis_cg, lis_minres, lis_bicg, lis_bicgstab,
+    ! lis_bicgsafe and the Jacobi and SSOR preconditioners), including its convergence test
     ! ||r_k||_2 <= tol*||r_0||_2 and return codes, so that a LIS option string
     ! ("-i cg -p jacobi -maxiter 100 -tol 1e-3 -initx_zeros false") gives the
     ! same method. What differs is the order of the floating-point sums:
@@ -38,6 +38,7 @@ module solver_krylov
     integer, parameter :: KRY_MINRES   = 2
     integer, parameter :: KRY_BICGSTAB = 3
     integer, parameter :: KRY_BICG     = 4
+    integer, parameter :: KRY_BICGSAFE = 5
 
     integer, parameter :: KRY_PREC_NONE   = 0
     integer, parameter :: KRY_PREC_JACOBI = 1
@@ -75,7 +76,7 @@ module solver_krylov
     private
     public :: KRY_CHUNK, KRY_SSOR_BLOCK
     public :: KRY_SUCCESS, KRY_BREAKDOWN, KRY_MAXITER
-    public :: KRY_CG, KRY_MINRES, KRY_BICGSTAB, KRY_BICG
+    public :: KRY_CG, KRY_MINRES, KRY_BICGSTAB, KRY_BICG, KRY_BICGSAFE
     public :: KRY_PREC_NONE, KRY_PREC_JACOBI, KRY_PREC_SSOR
     public :: krylov_opts, krylov_info
     public :: krylov_parse_opts
@@ -111,9 +112,10 @@ contains
                         case("minres");   opts%method = KRY_MINRES
                         case("bicgstab"); opts%method = KRY_BICGSTAB
                         case("bicg");     opts%method = KRY_BICG
+                        case("bicgsafe"); opts%method = KRY_BICGSAFE
                         case DEFAULT
                             call opt_error("solver '"//trim(tok(i+1))//"' is not implemented "// &
-                                           "(native: cg, minres, bicg, bicgstab)",settings)
+                                           "(native: cg, minres, bicg, bicgstab, bicgsafe)",settings)
                     end select
 
                 case("-p")
@@ -192,6 +194,7 @@ contains
             case(KRY_MINRES);   call solve_minres(info,A,x,b,opts)
             case(KRY_BICGSTAB); call solve_bicgstab(info,A,x,b,opts)
             case(KRY_BICG);     call solve_bicg(info,A,x,b,opts)
+            case(KRY_BICGSAFE); call solve_bicgsafe(info,A,x,b,opts)
         end select
 
         call system_clock(c1)
@@ -491,6 +494,107 @@ contains
         call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
 
     end subroutine solve_bicg
+
+    subroutine solve_bicgsafe(info,A,x,b,opts)
+        ! Preconditioned BiCGSafe (Fujino), shadow residual = r0 (lis_bicgsafe)
+
+        implicit none
+
+        type(krylov_info), intent(OUT)   :: info
+        type(kry_matrix),  intent(IN)    :: A
+        real(dp),          intent(INOUT) :: x(:)
+        real(dp),          intent(IN)    :: b(:)
+        type(krylov_opts), intent(IN)    :: opts
+
+        real(dp), allocatable :: r(:), rtld(:), mr(:), amr(:), t(:), mt(:), p(:), ap(:)
+        real(dp), allocatable :: y(:), u(:), au(:), z(:)
+        real(dp) :: bnrm, nrm2, alpha, beta, rho, rho_old, qsi, eta, tmp
+        real(dp) :: d_yy, d_amr_r, d_y_r, d_amr_y, d_amr_amr
+        integer  :: n, iter
+
+        n = A%n
+        allocate(r(n),rtld(n),mr(n),amr(n),t(n),mt(n),p(n),ap(n),y(n),u(n),au(n),z(n))
+        call vset(y,0.0_dp)
+        call vset(u,0.0_dp)
+        call vset(z,0.0_dp)
+
+        if (initial_residual(info,A,x,b,r,bnrm,opts%tol)) return
+
+        call vcopy(r,rtld)
+        call psolve(A,r,mr)
+        call matvec(A,mr,amr)
+        rho_old = kry_dot(rtld,r)
+        call vcopy(amr,ap)
+        call vcopy(mr,p)
+        beta = 0.0_dp
+        nrm2 = 1.0_dp
+
+        do iter = 1, opts%maxiter
+
+            alpha = rho_old / kry_dot(rtld,ap)
+
+            d_yy      = kry_dot(y,y)
+            d_amr_r   = kry_dot(amr,r)
+            d_y_r     = kry_dot(y,r)
+            d_amr_y   = kry_dot(amr,y)
+            d_amr_amr = kry_dot(amr,amr)
+            if (iter == 1) then
+                qsi = d_amr_r / d_amr_amr
+                eta = 0.0_dp
+            else
+                tmp = d_amr_amr*d_yy - d_amr_y*d_amr_y
+                qsi = (d_yy*d_amr_r - d_y_r*d_amr_y) / tmp
+                eta = (d_amr_amr*d_y_r - d_amr_y*d_amr_r) / tmp
+            end if
+
+            call vcopy(y,t)                     ! t = qsi*ap + eta*y
+            call vscale(eta,t)
+            call axpy(qsi,ap,t)
+
+            call psolve(A,t,mt)                 ! mt = M^-1 t
+            call xpay(mt,eta*beta,u)            ! u  = mt + eta*beta*u
+            call matvec(A,u,au)
+
+            call vscale(eta,z)                  ! z = qsi*mr + eta*z - alpha*u
+            call axpy(qsi,mr,z)
+            call axpy(-alpha,u,z)
+
+            call vscale(eta,y)                  ! y = qsi*amr + eta*y - alpha*au
+            call axpy(qsi,amr,y)
+            call axpy(-alpha,au,y)
+
+            call axpy(alpha,p,x)                ! x = x + alpha*p + z
+            call axpy(1.0_dp,z,x)
+
+            call axpy(-alpha,ap,r)              ! r = r - alpha*ap - y
+            call axpy(-1.0_dp,y,r)
+
+            nrm2 = sqrt(kry_dot(r,r)) * bnrm
+            if (opts%tol >= nrm2) then
+                call set_info(info,KRY_SUCCESS,iter,nrm2); return
+            end if
+
+            rho = kry_dot(rtld,r)
+            if (rho == 0.0_dp) then
+                call set_info(info,KRY_BREAKDOWN,iter,nrm2); return
+            end if
+
+            beta = (rho/rho_old) * (alpha/qsi)
+
+            call psolve(A,r,mr)
+            call matvec(A,mr,amr)
+
+            call axpy(-1.0_dp,u,p)              ! p  = mr + beta*(p - u)
+            call xpay(mr,beta,p)
+            call axpy(-1.0_dp,au,ap)            ! ap = amr + beta*(ap - au)
+            call xpay(amr,beta,ap)
+
+            rho_old = rho
+        end do
+
+        call set_info(info,KRY_MAXITER,opts%maxiter+1,nrm2)
+
+    end subroutine solve_bicgsafe
 
     logical function initial_residual(info,A,x,b,r,bnrm,tol) result(done)
         ! r = b - A x and bnrm = 1/||r||_2 (lis_solver_get_initial_residual,

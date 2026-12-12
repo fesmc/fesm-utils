@@ -14,6 +14,7 @@ All notable changes to fesm-utils are documented here.
   `make test-solver-krylov-lis` compares with LIS (needs `make lis`).
 - **solver_krylov**: BiCG (`-i bicg`, lis_bicg), with A^T applied from a transpose built in CSR and the
   transposed block SSOR; both sum in a fixed order.
+- **solver_krylov**: BiCGSafe (`-i bicgsafe`, lis_bicgsafe).
 
 ## [v1.5] - 2026-11-17
 
