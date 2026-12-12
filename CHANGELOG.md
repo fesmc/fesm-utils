@@ -15,6 +15,9 @@ All notable changes to fesm-utils are documented here.
 - **solver_krylov**: BiCG (`-i bicg`, lis_bicg), with A^T applied from a transpose built in CSR and the
   transposed block SSOR; both sum in a fixed order.
 - **solver_krylov**: BiCGSafe (`-i bicgsafe`, lis_bicgsafe).
+- **solver_krylov**: ILU(0) preconditioner (`-p ilu`, `-ilu_fill 0`; LIS ILU(k) with fill level 0) on the
+  same fixed row blocks as SSOR, renamed `KRY_SSOR_BLOCK` -> `KRY_PREC_BLOCK` (4096 rows). With one block it
+  matches LIS on one thread; with more blocks it takes more iterations (test matrix, n = 33127: CG 161 vs 105).
 
 ## [v1.5] - 2026-11-17
 

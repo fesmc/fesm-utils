@@ -25,6 +25,7 @@ program test_solver_krylov_lis
     call build_matrix("spd",ptr,idx,val,b,xtrue)
     call run_case("spd",    "-i cg -p jacobi -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
     call run_case("spd",    "-i cg -p ssor -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
+    call run_case("spd",    "-i cg -p ilu -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
     call run_case("spd",    "-i minres -p jacobi -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
 
     call build_matrix("negdef",ptr,idx,val,b,xtrue)
@@ -36,6 +37,9 @@ program test_solver_krylov_lis
     call run_case("nonsym", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicgsafe -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicgsafe -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicgstab -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicg -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicgsafe -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
 
     ! Small grid, one preconditioner block: SSOR as LIS on one thread
     call build_matrix("spd",ptr,idx,val,b,xtrue,small=.TRUE.)
@@ -45,6 +49,10 @@ program test_solver_krylov_lis
     call run_case("nonsym small", "-i bicg -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym small", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
     call run_case("nonsym small", "-i bicgsafe -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
+    call run_case("nonsym small", "-i bicg -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
+    call run_case("nonsym small", "-i bicgstab -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true", oneblock=.TRUE.)
+    call build_matrix("spd",ptr,idx,val,b,xtrue,small=.TRUE.)
+    call run_case("spd small",    "-i cg -p ilu -maxiter 2000 -tol 1.0e-10 -initx_zeros true", oneblock=.TRUE.)
 
     call lis_finalize(ierr)
 
@@ -95,7 +103,7 @@ contains
         end if
         ! Block preconditioners: LIS on 1 thread uses one block, native fixed
         ! blocks; the same only if the matrix fits in one block
-        blocked = (opts%precon == KRY_PREC_SSOR)
+        blocked = (opts%precon == KRY_PREC_SSOR .or. opts%precon == KRY_PREC_ILU)
         if (present(oneblock)) blocked = blocked .and. .not. oneblock
         if (.not. blocked) &
             call check(abs(iter_lis - info%iter) <= max(2, info%iter/20), "iterations within 5% of LIS")

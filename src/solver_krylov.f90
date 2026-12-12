@@ -3,7 +3,7 @@ module solver_krylov
     ! results that do not depend on the number of OpenMP threads.
     !
     ! The algorithms follow LIS 2.1 (lis_cg, lis_minres, lis_bicg, lis_bicgstab,
-    ! lis_bicgsafe and the Jacobi and SSOR preconditioners), including its convergence test
+    ! lis_bicgsafe and the Jacobi, SSOR and ILU(0) preconditioners), including its convergence test
     ! ||r_k||_2 <= tol*||r_0||_2 and return codes, so that a LIS option string
     ! ("-i cg -p jacobi -maxiter 100 -tol 1e-3 -initx_zeros false") gives the
     ! same method. What differs is the order of the floating-point sums:
@@ -11,8 +11,9 @@ module solver_krylov
     !   - Inner products and norms sum fixed chunks of KRY_CHUNK rows, each in
     !     row order, then the chunk sums in chunk order. The partition does not
     !     depend on the threads, only on n.
-    !   - SSOR is block SSOR on fixed blocks of KRY_SSOR_BLOCK rows (LIS uses
-    !     one block per thread, so its preconditioner changes with the threads).
+    !   - SSOR and ILU(0) work on fixed blocks of KRY_PREC_BLOCK rows,
+    !     dropping the couplings between blocks (LIS uses one block per thread,
+    !     so its preconditioner changes with the threads).
     !   - The matrix-vector product sums each row in storage order. The
     !     transposed product (BiCG) uses the transpose built in CSR, each of its
     !     rows in the order of the original rows (LIS sums per thread).
@@ -27,7 +28,7 @@ module solver_krylov
     ! Fixed partition sizes [rows]: changing them changes results (not their
     ! independence of the thread count).
     integer, parameter :: KRY_CHUNK      = 1024
-    integer, parameter :: KRY_SSOR_BLOCK = 4096
+    integer, parameter :: KRY_PREC_BLOCK = 4096
 
     ! Return status (same codes as LIS and solver_linear's LGS_*)
     integer, parameter :: KRY_SUCCESS   = 0
@@ -43,6 +44,7 @@ module solver_krylov
     integer, parameter :: KRY_PREC_NONE   = 0
     integer, parameter :: KRY_PREC_JACOBI = 1
     integer, parameter :: KRY_PREC_SSOR   = 2
+    integer, parameter :: KRY_PREC_ILU    = 3
 
     type krylov_opts
         integer  :: method      = KRY_CG        ! LIS default (-i cg)
@@ -67,17 +69,20 @@ module solver_krylov
         integer,  pointer, contiguous :: idx(:) => null()
         real(dp), pointer, contiguous :: val(:) => null()
         integer  :: precon
-        real(dp), allocatable :: wd(:)          ! Jacobi: 1/d; SSOR: 1/(omega*d)
+        real(dp), allocatable :: wd(:)          ! Jacobi: 1/d; SSOR: 1/(omega*d); ILU: 1/u_ii
+        ! ILU(0) factors within each block, strictly lower (by column) and upper
+        integer,  allocatable :: l_ptr(:), l_idx(:), u_ptr(:), u_idx(:)
+        real(dp), allocatable :: l_val(:), u_val(:)
         ! Transpose in CSR (BiCG only)
         integer,  allocatable :: ptr_t(:), idx_t(:)
         real(dp), allocatable :: val_t(:)
     end type
 
     private
-    public :: KRY_CHUNK, KRY_SSOR_BLOCK
+    public :: KRY_CHUNK, KRY_PREC_BLOCK
     public :: KRY_SUCCESS, KRY_BREAKDOWN, KRY_MAXITER
     public :: KRY_CG, KRY_MINRES, KRY_BICGSTAB, KRY_BICG, KRY_BICGSAFE
-    public :: KRY_PREC_NONE, KRY_PREC_JACOBI, KRY_PREC_SSOR
+    public :: KRY_PREC_NONE, KRY_PREC_JACOBI, KRY_PREC_SSOR, KRY_PREC_ILU
     public :: krylov_opts, krylov_info
     public :: krylov_parse_opts
     public :: krylov_solve
@@ -123,10 +128,15 @@ contains
                         case("none");   opts%precon = KRY_PREC_NONE
                         case("jacobi"); opts%precon = KRY_PREC_JACOBI
                         case("ssor");   opts%precon = KRY_PREC_SSOR
+                        case("ilu");    opts%precon = KRY_PREC_ILU
                         case DEFAULT
                             call opt_error("preconditioner '"//trim(tok(i+1))//"' is not implemented "// &
-                                           "(native: none, jacobi, ssor)",settings)
+                                           "(native: none, jacobi, ssor, ilu)",settings)
                     end select
+
+                case("-ilu_fill")
+                    if (trim(tok(i+1)) /= "0") &
+                        call opt_error("-ilu_fill: only ILU(0) is implemented",settings)
 
                 case("-maxiter")
                     read(tok(i+1),*,iostat=ios) opts%maxiter
@@ -651,6 +661,9 @@ contains
 
         A%precon = opts%precon
         if (A%precon == KRY_PREC_NONE) return
+        if (A%precon == KRY_PREC_ILU) then
+            call ilu_setup(A); return
+        end if
 
         allocate(A%wd(A%n))
 
@@ -705,6 +718,9 @@ contains
             case(KRY_PREC_SSOR)
                 call ssor_block_solve(A,r,z)
 
+            case(KRY_PREC_ILU)
+                call ilu_block_solve(A,r,z)
+
         end select
 
     end subroutine psolve
@@ -723,13 +739,15 @@ contains
                 call psolve(A,r,z)              ! M = M^T
             case(KRY_PREC_SSOR)
                 call ssor_block_solve_t(A,r,z)
+            case(KRY_PREC_ILU)
+                call ilu_block_solve_t(A,r,z)
         end select
 
     end subroutine psolve_t
 
     subroutine ssor_block_solve(A,r,z)
         ! Block SSOR, M = (D/w + L)(I + w D^-1 U) on each fixed block of
-        ! KRY_SSOR_BLOCK rows, couplings to other blocks dropped (as LIS does
+        ! KRY_PREC_BLOCK rows, couplings to other blocks dropped (as LIS does
         ! per thread block in lis_matrix_solve_csr, LIS_MATRIX_SSOR).
 
         implicit none
@@ -741,12 +759,12 @@ contains
         integer  :: nblk, ib, is, ie, i, k, j
         real(dp) :: t
 
-        nblk = (A%n + KRY_SSOR_BLOCK - 1) / KRY_SSOR_BLOCK
+        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
 
         !$omp parallel do private(ib,is,ie,i,k,j,t) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_SSOR_BLOCK + 1
-            ie = min(ib*KRY_SSOR_BLOCK,A%n)
+            is = (ib-1)*KRY_PREC_BLOCK + 1
+            ie = min(ib*KRY_PREC_BLOCK,A%n)
 
             ! Forward sweep: (D/w + L) y = r
             do i = is, ie
@@ -788,12 +806,12 @@ contains
 
         call vcopy(r,z)
 
-        nblk = (A%n + KRY_SSOR_BLOCK - 1) / KRY_SSOR_BLOCK
+        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
 
         !$omp parallel do private(ib,is,ie,i,k,j,t) schedule(static)
         do ib = 1, nblk
-            is = (ib-1)*KRY_SSOR_BLOCK + 1
-            ie = min(ib*KRY_SSOR_BLOCK,A%n)
+            is = (ib-1)*KRY_PREC_BLOCK + 1
+            ie = min(ib*KRY_PREC_BLOCK,A%n)
 
             ! (I + U^T w D^-1) y = r
             do i = is, ie
@@ -817,6 +835,199 @@ contains
         !$omp end parallel do
 
     end subroutine ssor_block_solve_t
+
+    subroutine ilu_setup(A)
+        ! ILU(0) on each fixed block of KRY_PREC_BLOCK rows: the sparsity of A
+        ! restricted to the block, factorised row by row (IKJ, as LIS
+        ! lis_numerical_fact_csr with fill level 0 on one thread block).
+        ! Blocks are independent; each is factorised by one thread.
+
+        implicit none
+
+        type(kry_matrix), intent(INOUT) :: A
+
+        integer  :: n, nblk, ib, is, ie, i, k, j, kl, ku, nl, nu, jrow, kk, col, jpos, m
+        integer,  allocatable :: jw(:)
+        integer  :: itmp
+        real(dp), allocatable :: d(:)
+        real(dp) :: vtmp
+
+        n    = A%n
+        nblk = (n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+
+        ! Pattern: strictly lower / upper entries of each row inside its block
+        allocate(A%l_ptr(n+1), A%u_ptr(n+1))
+        A%l_ptr(1) = 1; A%u_ptr(1) = 1
+        do i = 1, n
+            is = ((i-1)/KRY_PREC_BLOCK)*KRY_PREC_BLOCK + 1
+            ie = min(is+KRY_PREC_BLOCK-1,n)
+            nl = 0; nu = 0
+            do k = A%ptr(i), A%ptr(i+1)-1
+                j = A%idx(k)
+                if (j >= is .and. j < i)  nl = nl + 1
+                if (j > i  .and. j <= ie) nu = nu + 1
+            end do
+            A%l_ptr(i+1) = A%l_ptr(i) + nl
+            A%u_ptr(i+1) = A%u_ptr(i) + nu
+        end do
+        allocate(A%l_idx(A%l_ptr(n+1)-1), A%l_val(A%l_ptr(n+1)-1))
+        allocate(A%u_idx(A%u_ptr(n+1)-1), A%u_val(A%u_ptr(n+1)-1))
+        allocate(A%wd(n), d(n), jw(n))
+        jw = 0
+
+        !$omp parallel do private(ib,is,ie,i,k,j,kl,ku,jrow,kk,col,jpos,m,itmp,vtmp) schedule(static)
+        do ib = 1, nblk
+            is = (ib-1)*KRY_PREC_BLOCK + 1
+            ie = min(ib*KRY_PREC_BLOCK,n)
+
+            do i = is, ie
+
+                ! Row i of A inside the block; L columns sorted ascending
+                kl = A%l_ptr(i); ku = A%u_ptr(i)
+                d(i) = 0.0_dp
+                do k = A%ptr(i), A%ptr(i+1)-1
+                    j = A%idx(k)
+                    if (j < is .or. j > ie) cycle
+                    if (j < i) then
+                        A%l_idx(kl) = j; A%l_val(kl) = A%val(k); kl = kl + 1
+                    else if (j == i) then
+                        d(i) = A%val(k)
+                    else
+                        A%u_idx(ku) = j; A%u_val(ku) = A%val(k); ku = ku + 1
+                    end if
+                end do
+                do k = A%l_ptr(i)+1, A%l_ptr(i+1)-1           ! insertion sort
+                    itmp = A%l_idx(k); vtmp = A%l_val(k); m = k-1
+                    do while (m >= A%l_ptr(i))
+                        if (A%l_idx(m) <= itmp) exit
+                        A%l_idx(m+1) = A%l_idx(m); A%l_val(m+1) = A%l_val(m); m = m-1
+                    end do
+                    A%l_idx(m+1) = itmp; A%l_val(m+1) = vtmp
+                end do
+
+                ! Positions of row i's entries: jw(col) > 0 for L, < 0 for U,
+                ! jw(i) = n+1 for the diagonal
+                do k = A%l_ptr(i), A%l_ptr(i+1)-1
+                    jw(A%l_idx(k)) = k
+                end do
+                jw(i) = n+1
+                do k = A%u_ptr(i), A%u_ptr(i+1)-1
+                    jw(A%u_idx(k)) = -k
+                end do
+
+                do k = A%l_ptr(i), A%l_ptr(i+1)-1
+                    jrow = A%l_idx(k)
+                    A%l_val(k) = A%l_val(k)*A%wd(jrow)
+                    do kk = A%u_ptr(jrow), A%u_ptr(jrow+1)-1
+                        col  = A%u_idx(kk)
+                        jpos = jw(col)
+                        if (jpos == 0) cycle
+                        if (jpos == n+1) then
+                            d(i) = d(i) - A%l_val(k)*A%u_val(kk)
+                        else if (jpos > 0) then
+                            A%l_val(jpos) = A%l_val(jpos) - A%l_val(k)*A%u_val(kk)
+                        else
+                            A%u_val(-jpos) = A%u_val(-jpos) - A%l_val(k)*A%u_val(kk)
+                        end if
+                    end do
+                end do
+
+                do k = A%l_ptr(i), A%l_ptr(i+1)-1
+                    jw(A%l_idx(k)) = 0
+                end do
+                jw(i) = 0
+                do k = A%u_ptr(i), A%u_ptr(i+1)-1
+                    jw(A%u_idx(k)) = 0
+                end do
+
+                if (d(i) /= 0.0_dp) then
+                    A%wd(i) = 1.0_dp / d(i)
+                else
+                    A%wd(i) = 0.0_dp
+                end if
+            end do
+        end do
+        !$omp end parallel do
+
+        if (any(d == 0.0_dp)) then
+            write(*,*) "solver_krylov:: Error: zero pivot in the ILU(0) factorisation. Rows: ", &
+                       count(d == 0.0_dp)
+            stop "solver_krylov: zero ILU pivot"
+        end if
+
+    end subroutine ilu_setup
+
+    subroutine ilu_block_solve(A,r,z)
+        ! z = (LU)^-1 r on each block (lis_psolve_iluk_csr)
+
+        implicit none
+
+        type(kry_matrix), intent(IN)  :: A
+        real(dp),         intent(IN)  :: r(:)
+        real(dp),         intent(OUT) :: z(:)
+
+        integer  :: nblk, ib, is, ie, i, k
+        real(dp) :: t
+
+        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+
+        !$omp parallel do private(ib,is,ie,i,k,t) schedule(static)
+        do ib = 1, nblk
+            is = (ib-1)*KRY_PREC_BLOCK + 1
+            ie = min(ib*KRY_PREC_BLOCK,A%n)
+            do i = is, ie
+                t = r(i)
+                do k = A%l_ptr(i), A%l_ptr(i+1)-1
+                    t = t - A%l_val(k)*z(A%l_idx(k))
+                end do
+                z(i) = t
+            end do
+            do i = ie, is, -1
+                t = z(i)
+                do k = A%u_ptr(i), A%u_ptr(i+1)-1
+                    t = t - A%u_val(k)*z(A%u_idx(k))
+                end do
+                z(i) = A%wd(i)*t
+            end do
+        end do
+        !$omp end parallel do
+
+    end subroutine ilu_block_solve
+
+    subroutine ilu_block_solve_t(A,r,z)
+        ! z = (LU)^-T r on each block, column-oriented (lis_psolveh_iluk_csr)
+
+        implicit none
+
+        type(kry_matrix), intent(IN)  :: A
+        real(dp),         intent(IN)  :: r(:)
+        real(dp),         intent(OUT) :: z(:)
+
+        integer  :: nblk, ib, is, ie, i, k
+
+        call vcopy(r,z)
+
+        nblk = (A%n + KRY_PREC_BLOCK - 1) / KRY_PREC_BLOCK
+
+        !$omp parallel do private(ib,is,ie,i,k) schedule(static)
+        do ib = 1, nblk
+            is = (ib-1)*KRY_PREC_BLOCK + 1
+            ie = min(ib*KRY_PREC_BLOCK,A%n)
+            do i = is, ie
+                z(i) = A%wd(i)*z(i)
+                do k = A%u_ptr(i), A%u_ptr(i+1)-1
+                    z(A%u_idx(k)) = z(A%u_idx(k)) - A%u_val(k)*z(i)
+                end do
+            end do
+            do i = ie, is, -1
+                do k = A%l_ptr(i), A%l_ptr(i+1)-1
+                    z(A%l_idx(k)) = z(A%l_idx(k)) - A%l_val(k)*z(i)
+                end do
+            end do
+        end do
+        !$omp end parallel do
+
+    end subroutine ilu_block_solve_t
 
     ! ==== Vector and matrix kernels ====
 

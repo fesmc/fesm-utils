@@ -23,6 +23,7 @@ program test_solver_krylov
     call build_matrix("spd",ptr,idx,val,b,xtrue)
     call run_case("spd",    "-i cg -p jacobi -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
     call run_case("spd",    "-i cg -p ssor -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
+    call run_case("spd",    "-i cg -p ilu -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
     call run_case("spd",    "-i minres -p jacobi -maxiter 2000 -tol 1.0e-10 -initx_zeros true")
 
     call build_matrix("negdef",ptr,idx,val,b,xtrue)
@@ -34,6 +35,9 @@ program test_solver_krylov
     call run_case("nonsym", "-i bicg -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicgsafe -p jacobi -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
     call run_case("nonsym", "-i bicgsafe -p ssor -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicgstab -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicg -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
+    call run_case("nonsym", "-i bicgsafe -p ilu -maxiter 2000 -tol 1.0e-12 -initx_zeros true")
 
     ! BiCG-Jacobi diverges on the large nonsym matrix (as in LIS)
     call build_matrix("nonsym",ptr,idx,val,b,xtrue,small=.TRUE.)
