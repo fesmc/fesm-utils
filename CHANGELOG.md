@@ -2,6 +2,23 @@
 
 All notable changes to fesm-utils are documented here.
 
+## [Unreleased]
+
+### Added
+- **solver_krylov** (from Yelmo): Krylov solvers for sparse systems in CSR storage whose results do not
+  depend on the number of OpenMP threads. CG, MINRES and BiCGSTAB with Jacobi or SSOR preconditioning,
+  following the LIS 2.1 algorithms and reading LIS option strings (`krylov_parse_opts`,
+  `krylov_solve(info, x, ptr, idx, val, b, opts)`). Inner products sum fixed chunks of rows in a fixed
+  order and SSOR works on fixed row blocks, where LIS sums per thread and uses one SSOR block per thread.
+  `make check-solver-krylov` (bit-identical on 1, 2, 4 and 7 threads; solution error);
+  `make test-solver-krylov-lis` compares with LIS (needs `make lis`).
+- **solver_krylov**: BiCG (`-i bicg`, lis_bicg), with A^T applied from a transpose built in CSR and the
+  transposed block SSOR; both sum in a fixed order.
+- **solver_krylov**: BiCGSafe (`-i bicgsafe`, lis_bicgsafe).
+- **solver_krylov**: ILU(0) preconditioner (`-p ilu`, `-ilu_fill 0`; LIS ILU(k) with fill level 0) on the
+  same fixed row blocks as SSOR, renamed `KRY_SSOR_BLOCK` -> `KRY_PREC_BLOCK` (4096 rows). With one block it
+  matches LIS on one thread; with more blocks it takes more iterations (test matrix, n = 33127: CG 161 vs 105).
+
 ## [v1.5] - 2026-11-17
 
 ### Added
