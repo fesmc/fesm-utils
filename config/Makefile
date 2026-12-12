@@ -201,7 +201,7 @@ $(objdir)/subgrid.o: $(srcdir)/subgrid.f90 $(objdir)/precision.o
 $(objdir)/multitopo.o: $(srcdir)/multitopo.f90 $(objdir)/precision.o
 	$(FC) $(DFLAGS) $(FFLAGS) -c -o $@ $<
 
-$(objdir)/solver_krylov.o: $(srcdir)/solver_krylov.f90
+$(objdir)/fesm_linsolve.o: $(srcdir)/fesm_linsolve.f90 $(objdir)/fesm_log.o
 	$(FC) $(DFLAGS) $(FFLAGS) -c -o $@ $<
 
 $(objdir)/timer.o: $(srcdir)/timer.f90
@@ -300,7 +300,7 @@ fesmutils_libs = 	$(objdir)/constants.o \
 					$(objdir)/subgrid.o \
 					$(objdir)/multitopo.o \
 					$(objdir)/staggering.o \
-					$(objdir)/solver_krylov.o \
+					$(objdir)/fesm_linsolve.o \
 					$(objdir)/timer.o \
 					$(objdir)/timeout.o \
 					$(objdir)/timestepping.o \
@@ -427,21 +427,21 @@ test-phys-constants : fesmutils-static
 		@echo "    phys_constants test program ready: $(bindir)/test_phys_constants.x"
 		@echo " "
 
-test-solver-krylov : fesmutils-static
-		$(FC) $(DFLAGS) $(FFLAGS) -o $(bindir)/test_solver_krylov.x \
-			$(testdir)/solver/krylov_test_matrices.f90 $(testdir)/solver/test_solver_krylov.f90 \
+test-linsolve : fesmutils-static
+		$(FC) $(DFLAGS) $(FFLAGS) -o $(bindir)/test_linsolve.x \
+			$(testdir)/linsolve/linsolve_test_matrices.f90 $(testdir)/linsolve/test_linsolve.f90 \
 			-L${CURDIR}/$(objdir) -lfesmutils $(LFLAGS)
 		@echo " "
-		@echo "    solver_krylov test program ready: $(bindir)/test_solver_krylov.x"
+		@echo "    fesm_linsolve test program ready: $(bindir)/test_linsolve.x"
 		@echo " "
 
 # Comparison with LIS: needs `make lis` with the same openmp setting.
-test-solver-krylov-lis : fesmutils-static
-		$(FC) $(DFLAGS) $(FFLAGS) -I$(LIS_PREFIX)/include -o $(bindir)/test_solver_krylov_lis.x \
-			$(testdir)/solver/krylov_test_matrices.f90 $(testdir)/solver/test_solver_krylov_lis.F90 \
+test-linsolve-lis : fesmutils-static
+		$(FC) $(DFLAGS) $(FFLAGS) -I$(LIS_PREFIX)/include -o $(bindir)/test_linsolve_lis.x \
+			$(testdir)/linsolve/linsolve_test_matrices.f90 $(testdir)/linsolve/test_linsolve_lis.F90 \
 			-L${CURDIR}/$(objdir) -lfesmutils -L$(LIS_PREFIX)/lib -llis $(LFLAGS)
 		@echo " "
-		@echo "    solver_krylov vs LIS test program ready: $(bindir)/test_solver_krylov_lis.x"
+		@echo "    fesm_linsolve vs LIS test program ready: $(bindir)/test_linsolve_lis.x"
 		@echo " "
 
 test-root : fesmutils-static
@@ -754,12 +754,12 @@ check_abort = mkdir -p logs/check; nfail=0; \
          check-var-io check-series check-varslice check-multitopo check-units \
          check-varslice-clim check-tsgen check-zremap check-log check-clock check-fields \
          check-datasrc check-nml check-nml-compat check-topoprep check-htopo-write \
-         check-solver-krylov
+         check-linsolve
 
 check : check-coords check-phys-constants check-root check-ncio check-var-io \
         check-series check-varslice check-multitopo check-units check-varslice-clim \
         check-tsgen check-zremap check-log check-clock check-fields check-datasrc \
-        check-nml check-topoprep check-htopo-write check-solver-krylov
+        check-nml check-topoprep check-htopo-write check-linsolve
 		@echo " "
 		@echo "    make check: all tests passed (data tests: make check-data)."
 		@echo " "
@@ -770,8 +770,8 @@ check-phys-constants : test-phys-constants
 		@$(call check_run,test_phys_constants)
 check-root : test-root
 		@$(call check_run,test_roots)
-check-solver-krylov : test-solver-krylov
-		@$(call check_run,test_solver_krylov)
+check-linsolve : test-linsolve
+		@$(call check_run,test_linsolve)
 check-ncio : test-ncio
 		@$(call check_run,test_ncio_precision test_ncio_attr_ncid test_ncio_tiny)
 check-var-io : test-var-io
@@ -898,8 +898,8 @@ usage:
 	@echo " make libs             : builds fftw + lis + shtns (openmp=0|1)"
 	@echo " make test-coords      : compiles the coords test programs"
 	@echo " make test-root        : compiles the root_finder test program"
-	@echo " make test-solver-krylov     : compiles the solver_krylov test program"
-	@echo " make test-solver-krylov-lis : compiles solver_krylov vs LIS (needs make lis)"
+	@echo " make test-linsolve     : compiles the fesm_linsolve test program"
+	@echo " make test-linsolve-lis : compiles fesm_linsolve vs LIS (needs make lis)"
 	@echo " make test-ncio        : compiles the ncio test programs"
 	@echo " make test-var-io      : compiles the variable_io test program"
 	@echo " make test-regions     : compiles the regions test program"

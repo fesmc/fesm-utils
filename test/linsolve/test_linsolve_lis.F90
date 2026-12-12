@@ -1,11 +1,11 @@
-program test_solver_krylov_lis
-    ! solver_krylov against LIS with the same option string (1 thread, where
+program test_linsolve_lis
+    ! fesm_linsolve against LIS with the same option string (1 thread, where
     ! LIS SSOR and ILU use one block over all rows): status, iterations and
-    ! solution. Needs LIS (make lis), see make test-solver-krylov-lis.
+    ! solution. Needs LIS (make lis), see make test-linsolve-lis.
 
     !$ use omp_lib
-    use solver_krylov
-    use krylov_test_matrices
+    use fesm_linsolve
+    use linsolve_test_matrices
 
     implicit none
 
@@ -58,9 +58,9 @@ program test_solver_krylov_lis
 
     write(*,*)
     if (nfail == 0) then
-        write(*,*) "test_solver_krylov_lis: all checks passed"
+        write(*,*) "test_linsolve_lis: all checks passed"
     else
-        write(*,*) "test_solver_krylov_lis: FAILED checks: ", nfail
+        write(*,*) "test_linsolve_lis: FAILED checks: ", nfail
         error stop 1
     end if
 
@@ -71,20 +71,20 @@ contains
         character(len=*), intent(IN) :: name, settings
         logical, optional, intent(IN) :: oneblock
 
-        type(krylov_opts) :: opts
-        type(krylov_info) :: info
+        type(linsolve_opts) :: opts
+        type(linsolve_info) :: info
         real(dp), allocatable :: x(:), xl(:)
         real(dp) :: dlis, rlis
         integer  :: n, iter_lis, status_lis
         logical  :: blocked
 
         n = size(b)
-        call krylov_parse_opts(opts,settings)
+        call linsolve_opts_parse(opts,settings)
         write(*,"(/,a,a,a,a)") "== ", name, ": ", trim(settings)
 
         allocate(x(n),xl(n))
         x = 0.0_dp
-        call krylov_solve(info,x,ptr,idx,val,b,opts)
+        call linsolve_csr(info,x,ptr,idx,val,b,opts)
 
         xl = 0.0_dp
         call solve_lis(xl,iter_lis,status_lis,rlis,settings)
@@ -96,14 +96,14 @@ contains
                                         "  resid ", rlis, "  |x_lis - x|/|x| ", dlis
 
         call check(status_lis == info%status, "same status as LIS")
-        if (opts%method == KRY_MINRES) then
+        if (opts%method == LS_MINRES) then
             call check(dlis < 1e-8_dp, "solution within 1e-8 of LIS")
         else
             call check(dlis < 1e-6_dp, "solution within 1e-6 of LIS")
         end if
         ! Block preconditioners: LIS on 1 thread uses one block, native fixed
         ! blocks; the same only if the matrix fits in one block
-        blocked = (opts%precon == KRY_PREC_SSOR .or. opts%precon == KRY_PREC_ILU)
+        blocked = (opts%precon == LS_PREC_SSOR .or. opts%precon == LS_PREC_ILU)
         if (present(oneblock)) blocked = blocked .and. .not. oneblock
         if (.not. blocked) &
             call check(abs(iter_lis - info%iter) <= max(2, info%iter/20), "iterations within 5% of LIS")
@@ -164,4 +164,4 @@ contains
         end if
     end subroutine check
 
-end program test_solver_krylov_lis
+end program test_linsolve_lis
