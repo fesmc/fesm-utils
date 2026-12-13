@@ -4,6 +4,8 @@ All notable changes to fesm-utils are documented here.
 
 ## [Unreleased]
 
+## [v1.6] - 2026-12-13
+
 ### Added
 - **fesm_linsolve** (from Yelmo's solver_krylov): Krylov solvers for sparse systems in CSR storage whose results
   do not depend on the number of OpenMP threads, a replacement for the LIS subset the models use. CG, MINRES,
